@@ -146,6 +146,18 @@
 .is-android .stats__head .editor__spacer { display: none; }
 .is-android .stats__goal { width: 100%; justify-content: space-between; }
 .is-android .stats__toggle { min-height: 44px; }
+/* Chart columns are buttons, but they share the chart's width: the 44px touch minimum would push 30 of them out of the card. */
+.is-android .app .scx-bars .scx-bars__col { min-width: 0; min-height: 0; }
+/* Reading time: the Week/Month switch sits beside the label, so the total gets the whole width and stays on one line. */
+.is-android .scx-time .scx__row--top { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: 12px; row-gap: 2px; }
+.is-android .scx-time .scx__row--top > .scx__stack { display: contents; }
+.is-android .scx-time .scx__row--top .scx__label { grid-row: 1; grid-column: 1; }
+.is-android .scx-time .scx__row--top .scx-seg { grid-row: 1; grid-column: 2; align-self: center; }
+.is-android .scx-time .scx__row--top :is(.scx__hero, .scx__trend) { grid-column: 1 / -1; }
+.is-android .scx-time .scx__hero { white-space: nowrap; }
+/* A small switch, not two 44px buttons: the bar it sits in still gives a 32px target. */
+.is-android .app .scx-time .scx-seg--small { padding: 2px; gap: 0; border-radius: 16px; }
+.is-android .app .scx-time .scx-seg--small button { min-width: 0; min-height: 0; height: 28px; padding: 0 11px; border-radius: 14px; font-size: 12px; line-height: 1; }
 .is-android .vocab .stats__back { display: none; }
 .is-android .vocab .stats__head h1 { font-size: 30px; }
 .is-android .vocab .stats__head > .seg { width: 100%; display: flex; }
