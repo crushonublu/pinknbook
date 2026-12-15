@@ -39,6 +39,11 @@ export function relKind(label: string | null | undefined): RelKind {
   return "social";
 }
 
+/** The kind of tie of a shown label: the AI's own kind when it gave one, else what the words say. */
+export function kindOfLabel(label: { text?: string; kind?: RelKind } | null | undefined): RelKind {
+  return label?.kind ?? relKind(label?.text);
+}
+
 /** A label short enough for a chip: no trailing "(A – B)", at most `max` characters. */
 export function shortLabel(label: string, max = 26): string {
   const s = label.replace(/\s*\([^)]*\)\s*$/, "").trim() || label.trim();

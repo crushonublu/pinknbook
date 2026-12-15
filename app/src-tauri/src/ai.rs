@@ -90,6 +90,9 @@ pub struct Person {
     pub previous: Option<String>,
     #[serde(default)]
     pub passages: Vec<String>,
+    /// They say "tôi" / "I" in some of the passages (their diary, their letters).
+    #[serde(default)]
+    pub tells: bool,
 }
 
 #[derive(Deserialize)]
@@ -97,8 +100,41 @@ pub struct Pair {
     pub id: String,
     pub a: String,
     pub b: String,
+    /// Who each of the two is (their description from the people step).
+    #[serde(default)]
+    pub about_a: Option<String>,
+    #[serde(default)]
+    pub about_b: Option<String>,
+    #[serde(default)]
+    pub tells_a: bool,
+    #[serde(default)]
+    pub tells_b: bool,
     #[serde(default)]
     pub previous: Option<String>,
+    #[serde(default)]
+    pub passages: Vec<String>,
+}
+
+/// A part of a first-person book: who says "tôi" in it?
+#[derive(Deserialize)]
+pub struct VoiceItem {
+    pub id: String,
+    /// The end of the text just before the part.
+    #[serde(default)]
+    pub before: String,
+    /// How the part starts.
+    #[serde(default)]
+    pub opening: String,
+    /// Sentences where its narration says "tôi" / "I".
+    #[serde(default)]
+    pub passages: Vec<String>,
+}
+
+/// A name to say the type of (person, place, organisation or thing).
+#[derive(Deserialize)]
+pub struct NameItem {
+    pub id: String,
+    pub name: String,
     #[serde(default)]
     pub passages: Vec<String>,
 }
@@ -115,36 +151,77 @@ pub struct XrayJob {
     pub title: String,
     /// Language to write in: "vi" or "en".
     pub lang: String,
+    #[serde(default)]
     pub people: Vec<Person>,
+    #[serde(default)]
     pub pairs: Vec<Pair>,
+    #[serde(default)]
+    pub names: Vec<NameItem>,
+    #[serde(default)]
+    pub voices: Vec<VoiceItem>,
     #[serde(default)]
     pub roster: Vec<RosterItem>,
 }
 
-fn system_prompt(lang: &str) -> String {
-    let vi = lang.starts_with("vi");
+/// The instructions, with only the parts the job asks for (names, people,
+/// pairs): a model told about one task at a time mixes them up less.
+fn system_prompt(job: &XrayJob) -> String {
+    let vi = job.lang.starts_with("vi");
     let language = if vi { "Vietnamese" } else { "English" };
     // Examples only in the language wanted, so the model is not drawn to the other.
-    let (examples, unclear) = if vi {
-        ("\"cha – con\", \"vợ – chồng\", \"anh – em\", \"chủ – người hầu\", \"bạn thân\", \"cùng làng\"", "\"quen biết\"")
+    let bully = if vi { "cấp trên – nhân viên, hay chèn ép" } else { "boss – employee, a bully to him" };
+    let examples = if vi {
+        "\"cha – con\", \"vợ – chồng\", \"sếp – nhân viên\", \"đồng nghiệp\", \"bạn học cũ\", \"thầy – trò\", \"luật sư – thân chủ\", \"người yêu\", \"kẻ thù\""
     } else {
-        ("\"father – son\", \"husband – wife\", \"brothers\", \"master – servant\", \"close friends\"", "\"acquaintances\"")
+        "\"father – son\", \"husband – wife\", \"boss – employee\", \"colleagues\", \"old classmates\", \"teacher – pupil\", \"lawyer – client\", \"lovers\", \"enemies\""
     };
-    let (narrator, kin) = if vi { ("\"Tôi (người kể)\"", "\"Bố tôi\"") } else { ("\"I (narrator)\"", "\"My father\"") };
+    let (narrator, me, kin) = if vi { ("\"Tôi (người kể)\"", "tôi", "\"Bố tôi\"") } else { ("\"I (narrator)\"", "I", "\"My father\"") };
     let (caption, group) = if vi {
         ("\"cha của Elizabeth\", \"luật sư của công ty\"", "\"gia đình Holmes\", \"ban giám đốc\", \"phe nổi dậy\"")
     } else {
         ("\"Elizabeth's father\", \"the company's lawyer\"", "\"the Holmes family\", \"the board\", \"the rebels\"")
     };
-    format!(
+    let mut s = format!(
         "You help a reader keep track of the people in a book they are reading. The reader reads in \
-{language}: write every description, label and detail in {language} only, whatever language the passages, \
+{language}: write every description, label, detail and caption in {language} only, whatever language the passages, \
 names or earlier notes are in (keep names as the book writes them). You are given short \
 passages from the part of the book they have already read. Base everything only on these passages: do not \
-use what you may know about the book, and never hint at anything that happens later.
+use what you may know about the book, and never hint at anything that happens later. Every item comes with its \
+own passages: judge it from those (a pair also from what is said about its two people), never from another item's.
 
-For each person, write `description`: one or two sentences on who they are and their part in the story so far. \
-If an earlier description is given, update it with what the new passages add. \
+{narrator} stands for the book's narrator: whoever says \"{me}\" in the narration of a passage. A book can hand the \
+narration to someone else for a while (a diary, letters, a story told inside the story); then \"{me}\" is that \
+person, so judge from each passage who it is.
+"
+    );
+    if !job.names.is_empty() {
+        s += "
+NAMES lists names found in the book. For each, give `type`, what it is in this book, judging from its passages: \
+\"person\" (a character: someone who acts, speaks or is spoken of as a person, even when only mentioned; also a \
+named animal that acts like one), \"place\" (a country, region, city, street, building or other location), \
+\"org\" (a company, institution, school or university as a body, newspaper, team, party, army or other named \
+group), or \"term\" (anything else: a product or device, a ship, an event, a holiday, a day or month, a god or \
+saint called on, a word that is not a name, or a piece of a longer name).
+";
+    }
+    if !job.voices.is_empty() {
+        s += &format!(
+            "
+VOICES lists the parts of a book told in the first person, in book order: the end of the text just before each \
+part (Before), how it starts (Opening) and sentences where its narration says \"{me}\". For each part give \
+`speaker`, who says \"{me}\" in that part's narration: \"narrator\" for the book's own narrator (the one who \
+tells the first parts), the id (from ALL PEOPLE) of a listed person who tells this part (their diary, their \
+letters, a story they tell that takes over the narration), or \"other\" for someone not listed. A narrator who \
+only reads out or quotes a few lines of someone else is still the narrator. When unsure, \"narrator\".
+"
+        );
+    }
+    if !job.people.is_empty() {
+        s += &format!(
+            "
+For each person in PEOPLE, write `description`: one or two sentences on who they are and their part in the story \
+so far: what they do, and how they are tied to the others. If an earlier description is given, update it with what \
+the new passages add. \
 Also give `same_as`: the id (from ALL PEOPLE) of a different listed name that is the very same person, or an \
 empty string. Use it when the passages make it clear, for example the book's narrator (listed as {narrator}) \
 and the name others call the narrator by, or someone the narrator calls {kin} and that person's own name. \
@@ -155,17 +232,40 @@ person in the story: a company, a product, a place, or the book's author or tran
 Give `caption`: who they are in at most six words, for a line under their name (for example {caption}), or an \
 empty string if the passages do not say. Give `group`: the family, organisation or side they belong to in the \
 story, in two to four words (for example {group}), the same words for everyone in it, or an empty string.
-
-For each pair, write `label`: their relationship in a few words, naming both sides when they differ, the first \
-person's side first (for example {examples}). If the passages do not make it clear, say only what they show \
-(for example {unclear}). If the two names are the same person, say so. Write `detail`: one short sentence explaining it. If an earlier label is given, \
-keep it unless the new passages change it.
-
-Everything you write is in {language}; never mix languages. Use each `id` exactly as given. Reply with JSON only."
-    )
+"
+        );
+    }
+    if !job.pairs.is_empty() {
+        s += &format!(
+            "
+PAIRS lists two people who appear together, what is known about each (the Who lines) and passages where both \
+appear. For each pair:
+- `a` and `b`: copy the pair's two names exactly as given.
+- `kind`: \"family\" (kin, husband and wife, in-laws), \"love\" (lovers, sweethearts, one in love with the \
+other, not a married couple), \"work\" (boss \
+and staff, colleagues, business partners, lawyer and client, doctor and patient, master and servant), \"school\" \
+(classmates, teacher and pupil), \"friends\", \"conflict\" (enemies, rivals, one harming, cheating or suing the \
+other), \"same_person\" (both names are the same person), \"acquaintances\" (they know each other and no more is \
+shown) or \"unclear\" (the passages do not show how they are connected).
+- `label`: the tie in a few words, naming both sides when they differ, the first person's side first (for \
+example {examples}). Say only what the passages or the Who lines state or clearly show; never guess kinship or \
+romance. Name the lasting tie first (kin, marriage, love, work, school, friendship) and give `kind` for it; how \
+they treat each other comes after it, only if it matters (for example \"{bully}\"), never in its place. When \
+they are tied in more than one way (a boss who is also an old classmate), name the one the story shows most first.
+- `detail`: one short sentence explaining it, about these two only.
+- `evidence`: a short quote, one sentence or less, copied exactly, character for character, from this pair's own \
+passages, that shows the tie; use \"…\" only to leave words out.
+If `kind` is \"unclear\", leave `label`, `detail` and `evidence` empty. If an earlier label is given, check it \
+against the passages and the Who lines, and keep it only if they support it.
+"
+        );
+    }
+    s += &format!("\nEverything you write is in {language}; never mix languages. Use each `id` exactly as given. Reply with JSON only.");
+    s
 }
 
 fn user_prompt(job: &XrayJob) -> String {
+    let me = if job.lang.starts_with("vi") { "tôi" } else { "I" };
     let mut s = format!("Book: {}\n", job.title);
     if !job.roster.is_empty() {
         s += "\nALL PEOPLE (ids for same_as)\n";
@@ -173,13 +273,18 @@ fn user_prompt(job: &XrayJob) -> String {
             s += &format!("{}: {}\n", r.id, r.name);
         }
     }
-    s += "\nPEOPLE\n";
+    if !job.people.is_empty() {
+        s += "\nPEOPLE\n";
+    }
     for p in &job.people {
         s += &format!("\n[id: {}] {}", p.id, p.name);
         if !p.aliases.is_empty() {
             s += &format!(" (also: {})", p.aliases.join(", "));
         }
         s += "\n";
+        if p.tells {
+            s += &format!("In some passages {} is the one who says \"{me}\".\n", p.name);
+        }
         if let Some(prev) = &p.previous {
             s += &format!("Earlier description: {prev}\n");
         }
@@ -187,9 +292,19 @@ fn user_prompt(job: &XrayJob) -> String {
             s += &format!("Passage {}: {}\n", i + 1, t);
         }
     }
-    s += "\nPAIRS\n";
+    if !job.pairs.is_empty() {
+        s += "\nPAIRS\n";
+    }
     for p in &job.pairs {
         s += &format!("\n[id: {}] {} & {}\n", p.id, p.a, p.b);
+        for (name, about, tells) in [(&p.a, &p.about_a, p.tells_a), (&p.b, &p.about_b, p.tells_b)] {
+            if let Some(about) = about.as_deref().filter(|t| !t.trim().is_empty()) {
+                s += &format!("Who {name}: {about}\n");
+            }
+            if tells {
+                s += &format!("In some passages {name} is the one who says \"{me}\".\n");
+            }
+        }
         if let Some(prev) = &p.previous {
             s += &format!("Earlier label: {prev}\n");
         }
@@ -197,15 +312,50 @@ fn user_prompt(job: &XrayJob) -> String {
             s += &format!("Passage {}: {}\n", i + 1, t);
         }
     }
+    if !job.voices.is_empty() {
+        s += "\nVOICES (in book order)\n";
+    }
+    for v in &job.voices {
+        s += &format!("\n[id: {}]\n", v.id);
+        if !v.before.is_empty() {
+            s += &format!("Before: …{}\n", v.before);
+        }
+        s += &format!("Opening: {}…\n", v.opening);
+        for (i, t) in v.passages.iter().enumerate() {
+            s += &format!("Passage {}: {}\n", i + 1, t);
+        }
+    }
+    if !job.names.is_empty() {
+        s += "\nNAMES\n";
+    }
+    for n in &job.names {
+        s += &format!("\n[id: {}] {}\n", n.id, n.name);
+        for (i, t) in n.passages.iter().enumerate() {
+            s += &format!("Passage {}: {}\n", i + 1, t);
+        }
+    }
     s
 }
+
+const KINDS: [&str; 9] = ["family", "love", "work", "school", "friends", "conflict", "same_person", "acquaintances", "unclear"];
 
 fn schema() -> Value {
     json!({
         "type": "object",
         "additionalProperties": false,
-        "required": ["people", "pairs"],
+        "required": ["names", "voices", "people", "pairs"],
         "properties": {
+            "voices": { "type": "array", "items": {
+                "type": "object", "additionalProperties": false, "required": ["id", "speaker"],
+                "properties": { "id": { "type": "string" }, "speaker": { "type": "string" } }
+            }},
+            "names": { "type": "array", "items": {
+                "type": "object", "additionalProperties": false, "required": ["id", "type"],
+                "properties": {
+                    "id": { "type": "string" },
+                    "type": { "type": "string", "enum": ["person", "place", "org", "term"] }
+                }
+            }},
             "people": { "type": "array", "items": {
                 "type": "object", "additionalProperties": false, "required": ["id", "description", "same_as", "role", "caption", "group"],
                 "properties": {
@@ -215,16 +365,21 @@ fn schema() -> Value {
                 }
             }},
             "pairs": { "type": "array", "items": {
-                "type": "object", "additionalProperties": false, "required": ["id", "label", "detail"],
-                "properties": { "id": { "type": "string" }, "label": { "type": "string" }, "detail": { "type": "string" } }
+                "type": "object", "additionalProperties": false, "required": ["id", "a", "b", "kind", "label", "detail", "evidence"],
+                "properties": {
+                    "id": { "type": "string" }, "a": { "type": "string" }, "b": { "type": "string" },
+                    "kind": { "type": "string", "enum": KINDS },
+                    "label": { "type": "string" }, "detail": { "type": "string" }, "evidence": { "type": "string" }
+                }
             }}
         }
     })
 }
 
-/// Rough output size: a sentence or two, a role, a caption and a group per person, a label per pair, plus thinking.
+/// Rough output size: a type per name; a sentence or two, a role, a caption and
+/// a group per person; a label, a sentence and a quote per pair; plus thinking.
 fn output_guess(job: &XrayJob) -> u64 {
-    300 + 120 * job.people.len() as u64 + 70 * job.pairs.len() as u64
+    300 + 12 * job.names.len() as u64 + 15 * job.voices.len() as u64 + 120 * job.people.len() as u64 + 130 * job.pairs.len() as u64
 }
 
 #[derive(Serialize)]
@@ -262,7 +417,7 @@ async fn http_error(resp: reqwest::Response) -> String {
 /// What a run would send and roughly cost.
 #[tauri::command]
 pub async fn xray_ai_estimate(provider: Provider, job: XrayJob) -> Result<Estimate, String> {
-    let system = system_prompt(&job.lang);
+    let system = system_prompt(&job);
     let user = user_prompt(&job);
     let output = output_guess(&job);
     let (input, exact) = match provider {
@@ -311,12 +466,17 @@ pub struct AiResult {
     pub model: String,
 }
 
-/// Run the labelling. The result is `{people: [{id, description, same_as, role, caption, group}], pairs: [{id, label, detail}]}`.
+/// Run one batch. The result is `{names: [{id, type}], people: [{id, description, same_as, role, caption, group}],
+/// pairs: [{id, a, b, kind, label, detail, evidence}]}`; xrayAi.ts checks the pairs' quotes against their passages.
 #[tauri::command]
 pub async fn xray_ai_run(provider: Provider, job: XrayJob) -> Result<AiResult, String> {
     let key = key_or_err(provider)?;
-    let system = system_prompt(&job.lang);
+    let system = system_prompt(&job);
     let user = user_prompt(&job);
+    // Ties are read between the lines and repay thinking; saying what a name is
+    // or who someone is does not, and thinking is most of the cost.
+    // Telling a diary from its frame takes reasoning across parts too.
+    let deep = !job.pairs.is_empty() || !job.voices.is_empty();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(600))
         .build()
@@ -334,7 +494,7 @@ pub async fn xray_ai_run(provider: Provider, job: XrayJob) -> Result<AiResult, S
                     "system": system,
                     "messages": [{ "role": "user", "content": user }],
                     "output_config": {
-                        "effort": "low",
+                        "effort": if deep { "medium" } else { "low" },
                         "format": { "type": "json_schema", "schema": schema() }
                     },
                     // On a safety decline, the API retries on a fallback model.
@@ -375,20 +535,23 @@ pub async fn xray_ai_run(provider: Provider, job: XrayJob) -> Result<AiResult, S
             // JSON mode wants the word "json" and an example of the shape.
             let system = format!(
                 "{system}\n\nReply with a json object shaped like: \
-{{\"people\": [{{\"id\": \"p1\", \"description\": \"...\", \"same_as\": \"\", \"role\": \"supporting\", \"caption\": \"...\", \"group\": \"\"}}], \"pairs\": [{{\"id\": \"r1\", \"label\": \"...\", \"detail\": \"...\"}}]}}"
+{{\"names\": [{{\"id\": \"n1\", \"type\": \"person\"}}], \
+\"voices\": [{{\"id\": \"v1\", \"speaker\": \"narrator\"}}], \
+\"people\": [{{\"id\": \"p1\", \"description\": \"...\", \"same_as\": \"\", \"role\": \"supporting\", \"caption\": \"...\", \"group\": \"\"}}], \
+\"pairs\": [{{\"id\": \"r1\", \"a\": \"...\", \"b\": \"...\", \"kind\": \"work\", \"label\": \"...\", \"detail\": \"...\", \"evidence\": \"...\"}}]}}. \
+Leave out none of the four lists (an empty list when there is nothing for it)."
             );
             let mut last_err = String::new();
-            // JSON mode can come back blank; try once more.
-            for _ in 0..2 {
+            // Thinking for ties; JSON mode can come back blank, so a second
+            // try goes without it.
+            for think in [deep, false] {
                 let resp = client
                     .post(DEEPSEEK_URL)
                     .bearer_auth(&key)
                     .json(&json!({
                         "model": DEEPSEEK_MODEL,
                         "max_tokens": 32000,
-                        // Thinking is on by default and eats the output budget;
-                        // labelling short passages does not need it.
-                        "thinking": { "type": "disabled" },
+                        "thinking": { "type": if think { "enabled" } else { "disabled" } },
                         "response_format": { "type": "json_object" },
                         "messages": [
                             { "role": "system", "content": system },
@@ -579,31 +742,110 @@ pub fn xray_save(db: tauri::State<crate::db::Db>, asin: String, part: String, js
 mod tests {
     use super::*;
 
+    fn job(lang: &str) -> XrayJob {
+        XrayJob {
+            title: "T".into(),
+            lang: lang.into(),
+            people: vec![Person { id: "p1".into(), name: "Alyosha".into(), aliases: vec!["Alexey".into()], previous: None, passages: vec!["x".into()], tells: false }],
+            pairs: vec![Pair {
+                id: "r1".into(),
+                a: "Alyosha".into(),
+                b: "Ivan".into(),
+                about_a: Some("Em út nhà Karamazov.".into()),
+                about_b: None,
+                tells_a: false,
+                tells_b: true,
+                previous: Some("anh – em".into()),
+                passages: vec!["y".into()],
+            }],
+            names: vec![NameItem { id: "n1".into(), name: "Skotoprigonyevsk".into(), passages: vec!["z".into()] }],
+            voices: vec![VoiceItem { id: "v1".into(), before: "Tôi mở cuốn sổ.".into(), opening: "Mấy tuần đầu ở Berlin".into(), passages: vec!["tôi học".into()] }],
+            roster: vec![RosterItem { id: "p1".into(), name: "Alyosha".into() }, RosterItem { id: "p2".into(), name: "Tôi (người kể)".into() }],
+        }
+    }
+
     #[test]
     fn prompt_lists_people_and_pairs() {
-        let job = XrayJob {
-            title: "T".into(),
-            lang: "vi".into(),
-            people: vec![Person { id: "p1".into(), name: "Alyosha".into(), aliases: vec!["Alexey".into()], previous: None, passages: vec!["x".into()] }],
-            pairs: vec![Pair { id: "r1".into(), a: "Alyosha".into(), b: "Ivan".into(), previous: Some("anh – em".into()), passages: vec!["y".into()] }],
-            roster: vec![RosterItem { id: "p1".into(), name: "Alyosha".into() }, RosterItem { id: "p2".into(), name: "Tôi (người kể)".into() }],
-        };
-        let u = user_prompt(&job);
+        let u = user_prompt(&job("vi"));
         assert!(u.contains("[id: p1] Alyosha (also: Alexey)"));
         assert!(u.contains("[id: r1] Alyosha & Ivan"));
+        assert!(u.contains("Who Alyosha: Em út nhà Karamazov.") && !u.contains("Who Ivan"), "who each is, when known");
         assert!(u.contains("Earlier label: anh – em"));
         assert!(u.contains("ALL PEOPLE") && u.contains("p2: Tôi (người kể)"));
-        assert!(system_prompt("vi").contains("Bố tôi") && system_prompt("en").contains("My father"));
-        let vi = system_prompt("vi");
+        assert!(u.contains("NAMES") && u.contains("[id: n1] Skotoprigonyevsk"));
+        assert!(u.contains("In some passages Ivan is the one who says \"tôi\".") && !u.contains("Alyosha is the one"));
+        assert!(u.contains("VOICES (in book order)") && u.contains("Before: …Tôi mở cuốn sổ.") && u.contains("Opening: Mấy tuần đầu ở Berlin…"));
+        let vi = system_prompt(&job("vi"));
+        let en = system_prompt(&job("en"));
+        assert!(vi.contains("Bố tôi") && en.contains("My father"));
         assert!(vi.contains("in Vietnamese only") && vi.contains("vợ – chồng") && !vi.contains("father"));
-        let en = system_prompt("en");
         assert!(en.contains("in English only") && en.contains("father – son") && !en.contains("vợ"));
+        // Work ties are offered as well as family ones, so a boss is not taken for a brother-in-law.
+        assert!(vi.contains("sếp – nhân viên") && vi.contains("đồng nghiệp") && en.contains("colleagues"));
         // How much each person matters, a short caption and a group, for the phone map.
         let people = &schema()["properties"]["people"]["items"];
         for f in ["role", "caption", "group"] {
             assert!(people["required"].as_array().unwrap().iter().any(|v| v == f), "{f} is required");
         }
         assert!(vi.contains("not_a_character") && vi.contains("cha của Elizabeth") && en.contains("Elizabeth's father"));
+    }
+
+    #[test]
+    fn prompt_asks_only_what_the_job_has() {
+        let mut j = job("vi");
+        j.people.clear();
+        j.pairs.clear();
+        j.voices.clear();
+        let s = system_prompt(&j);
+        let u = user_prompt(&j);
+        assert!(s.contains("NAMES lists") && !s.contains("PAIRS lists") && !s.contains("For each person"));
+        assert!(!u.contains("PEOPLE\n") && !u.contains("PAIRS\n"));
+        let mut j = job("vi");
+        j.names.clear();
+        j.people.clear();
+        j.voices.clear();
+        let s = system_prompt(&j);
+        assert!(s.contains("PAIRS lists") && s.contains("`evidence`") && !s.contains("NAMES lists") && !s.contains("VOICES lists"));
+        let mut j = job("en");
+        j.names.clear();
+        j.people.clear();
+        j.pairs.clear();
+        let s = system_prompt(&j);
+        assert!(s.contains("VOICES lists") && s.contains("says \"I\"") && s.contains("\"narrator\""));
+    }
+
+    #[test]
+    fn pairs_must_echo_their_names_and_quote_the_book() {
+        let pairs = &schema()["properties"]["pairs"]["items"];
+        for f in ["a", "b", "kind", "evidence"] {
+            assert!(pairs["required"].as_array().unwrap().iter().any(|v| v == f), "{f} is required");
+        }
+        let kinds = pairs["properties"]["kind"]["enum"].as_array().unwrap();
+        assert!(kinds.iter().any(|k| k == "work") && kinds.iter().any(|k| k == "unclear"));
+        let names = &schema()["properties"]["names"]["items"]["properties"]["type"]["enum"];
+        assert_eq!(names.as_array().unwrap().len(), 4);
+    }
+
+    /// Run one job from a file through the provider, with the key saved in the
+    /// app: `XRAY_JOB=job.json XRAY_OUT=out.json XRAY_PROVIDER=deepseek cargo test
+    /// --lib ai::tests::run_job_file -- --ignored`. For trying prompts on a real
+    /// book (it spends a little of the reader's credit).
+    #[test]
+    #[ignore]
+    fn run_job_file() {
+        let path = std::env::var("XRAY_JOB").expect("XRAY_JOB");
+        let out = std::env::var("XRAY_OUT").expect("XRAY_OUT");
+        let provider = match std::env::var("XRAY_PROVIDER").as_deref() {
+            Ok("anthropic") => Provider::Anthropic,
+            _ => Provider::Deepseek,
+        };
+        let job: XrayJob = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        let res = tauri::async_runtime::block_on(xray_ai_run(provider, job));
+        let body = match res {
+            Ok(r) => json!({ "result": r.result, "cost_usd": r.cost_usd, "model": r.model, "input_tokens": r.input_tokens, "output_tokens": r.output_tokens }),
+            Err(e) => json!({ "error": e }),
+        };
+        std::fs::write(out, serde_json::to_string(&body).unwrap()).unwrap();
     }
 
     #[test]

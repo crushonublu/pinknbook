@@ -63,10 +63,45 @@ const AI = {
   },
 };
 
+/**
+ * `&aitest=1`: a made-up model behind "Label with AI", to try the whole run
+ * (names, people, pairs). The first pair of each batch quotes a sentence that
+ * is not in its passages, so it is asked again alone, where it quotes its own.
+ */
+const aiTest = q.get("aitest") === "1";
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-mockIPC((cmd: string): any => {
+function fakeRun(job: any) {
+  return {
+    result: {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      names: job.names.map((n: any) => ({ id: n.id, type: n.name === "Lumen" ? "org" : "person" })),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      people: job.people.map((p: any) => ({ id: p.id, description: `(thử) ${p.name} trong truyện.`, same_as: "", role: "supporting", caption: "", group: "" })),
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      pairs: job.pairs.map((p: any, i: number) => ({
+        id: p.id,
+        a: p.a,
+        b: p.b,
+        kind: "work",
+        label: "đồng nghiệp (thử)",
+        detail: "",
+        evidence: i === 0 && job.pairs.length > 1 ? "một câu không hề có trong sách" : p.passages[0].replace(/^…/, "").slice(0, 40),
+      })),
+    },
+    input_tokens: 0,
+    output_tokens: 0,
+    cost_usd: 0.001,
+    model: "fake",
+  };
+}
+
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+mockIPC((cmd: string, args: any): any => {
   // Lumen is a company (the offline finder files it as a term).
   if (cmd === "xray_load") return { idx: null, edits: JSON.stringify({ types: { Lumen: "org" } }), ai: withAi ? JSON.stringify(AI) : null };
+  if (aiTest && cmd === "ai_key_status") return { anthropic: "…test", deepseek: "…test" };
+  if (aiTest && cmd === "xray_ai_estimate") return { input_tokens: 1000, output_tokens: 200, cost_usd: 0.001, exact_input: false, model: "fake" };
+  if (aiTest && cmd === "xray_ai_run") return fakeRun(args.job);
   return null;
 });
 

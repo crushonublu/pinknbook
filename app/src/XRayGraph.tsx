@@ -7,7 +7,8 @@ import { STR, type Lang } from "./i18n";
 import { Icon } from "./icons";
 import { XRayDetail, mergeAsOne, TYPE_COLOR, TYPE_ICON, type XrayState } from "./XRay";
 import { chunkTexts, links, mentionContexts, pairKey, upTo, type Entity, type Link, type XrEdits, type XrType } from "./xrayIndex";
-import { KIND_ORDER, bounds, initials, layout, nodeBoxes, placeLabels, relKind, shortLabel, type GNode, type LabelItem, type RelKind } from "./graphLayout";
+import { AI_VERSION, applyUpdate, batches, plan, run as runAi, type Plan, type RunResult, type Source } from "./xrayAi";
+import { KIND_ORDER, bounds, initials, kindOfLabel, layout, nodeBoxes, placeLabels, relKind, shortLabel, type GNode, type LabelItem, type RelKind } from "./graphLayout";
 
 export type AiProvider = "anthropic" | "deepseek";
 export const PROVIDER_NAME: Record<AiProvider, string> = { anthropic: "Claude", deepseek: "DeepSeek" };
@@ -111,7 +112,7 @@ export function XRayGraph({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [allLinks, shownKey, x.labelOf]);
   const edgesKey = edges.map((l) => l.key).join("|");
-  const kindOf = useMemo(() => new Map(edges.map((l) => [l.key, relKind(x.labelOf(l.key)?.text)])), [edges, x.labelOf]);
+  const kindOf = useMemo(() => new Map(edges.map((l) => [l.key, kindOfLabel(x.labelOf(l.key))])), [edges, x.labelOf]);
   const maxW = Math.max(1, ...edges.map((e) => e.chunks.length));
 
   useLayoutEffect(() => {
@@ -347,7 +348,7 @@ export function XRayGraph({
   useEffect(() => {
     const done = new Set(x.edits.autoMerged ?? []);
     const todo = Object.entries(x.ai.labels)
-      .filter(([k, v]) => !done.has(k) && relKind(v.label) === "same")
+      .filter(([k, v]) => !done.has(k) && (v.kind ? v.kind === "same_person" : relKind(v.label) === "same"))
       .map(([k]) => k.split("\u0001") as [string, string]);
     if (todo.length) autoMerge(todo);
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -668,7 +669,7 @@ function PersonPanel({
             const other = x.byKey.get(l.a === e.key ? l.b : l.a);
             if (!other) return null;
             const lab = x.labelOf(l.key);
-            const kind = relKind(lab?.text);
+            const kind = kindOfLabel(lab);
             return (
               <li key={l.key}>
                 <button onClick={() => onPickEdge(l.key)}>
@@ -731,7 +732,7 @@ export function EdgePanel({
   const a = x.byKey.get(link.a);
   const b = x.byKey.get(link.b);
   const lab = x.labelOf(link.key);
-  const kind = relKind(lab?.text);
+  const kind = kindOfLabel(lab);
   const [text, setText] = useState(x.edits.labels[link.key] ?? "");
   const [passages, setPassages] = useState<string[] | null>(null);
   useEffect(() => {
@@ -814,56 +815,11 @@ interface Estimate {
   exact_input: boolean;
   model: string;
 }
-interface RunResult {
-  result: {
-    people?: { id: string; description: string; same_as?: string; role?: string; caption?: string; group?: string }[];
-    pairs?: { id: string; label: string; detail: string }[];
-  };
-  cost_usd: number;
-}
 
-/** People and pairs per request: small answers that never hit the output limit. */
-const BATCH_PEOPLE = 8;
-const BATCH_PAIRS = 12;
+/** Let the map take in what was just saved (new types) before reading it. */
+const settle = () => new Promise<void>((r) => setTimeout(r, 150));
 
-function batches(job: Job): Job[] {
-  const out: Job[] = [];
-  for (let i = 0; i * BATCH_PEOPLE < job.people.length || i * BATCH_PAIRS < job.pairs.length; i++) {
-    out.push({
-      ...job,
-      people: job.people.slice(i * BATCH_PEOPLE, (i + 1) * BATCH_PEOPLE),
-      pairs: job.pairs.slice(i * BATCH_PAIRS, (i + 1) * BATCH_PAIRS),
-    });
-  }
-  return out;
-}
-
-function halves(job: Job): Job[] {
-  const p = Math.ceil(job.people.length / 2);
-  const r = Math.ceil(job.pairs.length / 2);
-  return [
-    { ...job, people: job.people.slice(0, p), pairs: job.pairs.slice(0, r) },
-    { ...job, people: job.people.slice(p), pairs: job.pairs.slice(r) },
-  ].filter((j) => j.people.length || j.pairs.length);
-}
-
-interface Job {
-  title: string;
-  lang: string;
-  people: { id: string; name: string; aliases: string[]; previous?: string; passages: string[] }[];
-  pairs: { id: string; a: string; b: string; previous?: string; passages: string[] }[];
-  /** Everyone on the map with their ids, so `same_as` can name someone in another batch. */
-  roster: { id: string; name: string }[];
-}
-
-function trimPassage(s: string, names: string[]): string {
-  if (s.length <= 700) return s;
-  // Keep the part around the first name.
-  const at = Math.max(0, Math.min(...names.map((n) => (s.indexOf(n) < 0 ? s.length : s.indexOf(n)))) - 250);
-  return (at > 0 ? "…" : "") + s.slice(at, at + 700) + (at + 700 < s.length ? "…" : "");
-}
-
-/** "Label with AI": build the job from what is new since last time, show the cost, send. */
+/** "Label with AI": plan what is new since last time, show the cost, send (the steps are in xrayAi.ts). */
 export function AiButton({
   lang,
   x,
@@ -890,7 +846,7 @@ export function AiButton({
     | { s: "idle" }
     | { s: "preparing" }
     | { s: "nokey" }
-    | { s: "confirm"; job: Job; ids: Map<string, string>; est: { input_tokens: number; output_tokens: number; cost_usd: number; exact_input: boolean; model: string }; passages: number }
+    | { s: "confirm"; plan: Plan; est: Estimate; passages: number }
     | { s: "running"; done: number; total: number }
     | { s: "done"; msg: string }
     | { s: "error"; msg: string }
@@ -898,6 +854,24 @@ export function AiButton({
   const [key, setKey] = useState("");
   const name = PROVIDER_NAME[provider];
   const usd = (v: number) => (v < 0.01 ? "< $0.01" : `$${v.toFixed(2)}`);
+  // The map as it is now: the names step can change who is a person while a run goes on.
+  const live = useRef({ x, people, edges });
+  live.current = { x, people, edges };
+
+  const source = (s: XrayState): Source => ({
+    title,
+    // Written for the reader, in the app's language (the book's own tag is often wrong).
+    lang,
+    limit: s.limit,
+    index: s.index!,
+    ai: s.ai,
+    edits: s.edits,
+    byKey: s.byKey,
+    contexts: (ms) => mentionContexts(view, ms),
+    chunks: (ids) => chunkTexts(view, s.index!, ids, true),
+  });
+  /** Ties the book names itself ("bố tôi") are never asked about. */
+  const skip = (k: string) => live.current.x.labelOf(k)?.from === "auto";
 
   async function prepare() {
     setStage({ s: "preparing" });
@@ -907,60 +881,14 @@ export function AiButton({
         setStage({ s: "nokey" });
         return;
       }
-      const limit = x.limit;
-      const ids = new Map<string, string>();
-      // Written for the reader, in the app's language (the book's own tag is often wrong).
-      const listed = people.slice(0, 40);
-      const job: Job = { title, lang, people: [], pairs: [], roster: listed.map((e, i) => ({ id: `p${i + 1}`, name: e.name })) };
-      listed.forEach((e, i) => ids.set(`p${i + 1}`, e.key));
-      const roleForms = new Set(x.index!.forms.filter((f) => f.role).map((f) => f.form));
-      let passages = 0;
-      // People: a few sentences each from what was read since the last run.
-      for (const [i, e] of listed.entries()) {
-        const old = x.ai.descriptions[e.key];
-        const prev = old?.lang === lang ? old : undefined;
-        // "Tôi (người kể)" / "Bố tôi" not yet tied to a name: always ask, with more to go on.
-        const unnamed = e.forms.every((f) => roleForms.has(f));
-        const seen = upTo(e, limit);
-        const fresh = unnamed ? seen : seen.filter((m) => !prev || m[4] > prev.upTo);
-        if (!fresh.length) continue;
-        const spots = unnamed ? [0, 0.2, 0.4, 0.6, 0.8, 1] : [0, 0.5, 1];
-        const pick = spots.map((f) => fresh[Math.min(fresh.length - 1, Math.floor(f * (fresh.length - 1)))]).filter((m, k, arr) => arr.indexOf(m) === k);
-        const ctx = await mentionContexts(view, pick);
-        const id = `p${i + 1}`;
-        job.people.push({ id, name: e.name, aliases: e.forms.filter((f) => f !== e.name).slice(0, 4), previous: prev?.text, passages: ctx });
-        passages += ctx.length;
-      }
-      // Pairs: up to three new passages where both appear (not the ones the reader labelled).
-      let r = 0;
-      for (const l of edges.slice(0, 50)) {
-        if (x.edits.labels[l.key] || x.labelOf(l.key)?.from === "auto") continue;
-        const old = x.ai.labels[l.key];
-        const prev = old?.lang === lang ? old : undefined;
-        const fresh = l.chunks.filter((c) => !prev || x.index!.chunks[c].fraction > prev.upTo);
-        if (!fresh.length) continue;
-        const pick = fresh.length <= 3 ? fresh : [fresh[0], fresh[Math.floor(fresh.length / 2)], fresh[fresh.length - 1]];
-        const texts = await chunkTexts(view, x.index!, pick);
-        const a = x.byKey.get(l.a)!;
-        const b = x.byKey.get(l.b)!;
-        const id = `r${++r}`;
-        ids.set(id, l.key);
-        job.pairs.push({
-          id,
-          a: a.name,
-          b: b.name,
-          previous: prev?.label,
-          passages: pick.map((c) => trimPassage(texts.get(c) ?? "", [...a.forms, ...b.forms])).filter(Boolean),
-        });
-        passages += pick.length;
-      }
-      if (!job.people.length && !job.pairs.length) {
+      const p = await plan(source(x), x.ents, people, edges, skip);
+      if (!p.names.length && !p.voices.length && !p.people.length && !p.pairs.length) {
         setStage({ s: "done", msg: t.xrAiNothing });
         return;
       }
       // Estimate every batch (the instructions repeat in each) and add them up.
-      const est = { input_tokens: 0, output_tokens: 0, cost_usd: 0, exact_input: true, model: "" };
-      for (const b of batches(job)) {
+      const est: Estimate = { input_tokens: 0, output_tokens: 0, cost_usd: 0, exact_input: true, model: "" };
+      for (const b of batches({ title, lang, names: p.names, voices: p.voices, people: p.people, pairs: p.pairs, roster: p.roster })) {
         const e = await invoke<Estimate>("xray_ai_estimate", { provider, job: b });
         est.input_tokens += e.input_tokens;
         est.output_tokens += e.output_tokens;
@@ -968,91 +896,58 @@ export function AiButton({
         est.exact_input &&= e.exact_input;
         est.model = e.model;
       }
-      setStage({ s: "confirm", job, ids, est, passages });
+      const passages = [...p.names, ...p.voices, ...p.people, ...p.pairs].reduce((n, i) => n + i.passages.length, 0);
+      setStage({ s: "confirm", plan: p, est, passages });
     } catch (e) {
       setStage({ s: "error", msg: String(e) });
     }
   }
 
-  async function run(job: Job, ids: Map<string, string>) {
+  async function run(p: Plan) {
     const limit = x.limit;
-    const queue = batches(job);
-    let total = queue.length;
-    let done = 0;
-    let nl = 0;
-    let nd = 0;
-    let spent = 0;
-    setStage({ s: "running", done, total });
+    const saved = { labels: 0, people: 0 };
+    setStage({ s: "running", done: 0, total: 1 });
     try {
-      while (queue.length) {
-        const b = queue.shift()!;
-        let res: RunResult;
-        try {
-          res = await invoke<RunResult>("xray_ai_run", { provider, job: b });
-        } catch (e) {
-          // Cut off: send the batch again in two halves.
-          const size = b.people.length + b.pairs.length;
-          if (String(e) === "max_tokens" && size > 1) {
-            queue.unshift(...halves(b));
-            total += 1;
-            setStage({ s: "running", done, total });
-            continue;
-          }
-          throw e;
-        }
-        spent += res.cost_usd;
-        const people = (res.result.people ?? []).filter((p) => ids.has(p.id) && p.description?.trim());
-        const ROLES = ["main", "supporting", "minor", "not_a_character"] as const;
-        const isRole = (r: unknown): r is (typeof ROLES)[number] => ROLES.includes(r as (typeof ROLES)[number]);
-        const pairs = (res.result.pairs ?? []).filter((p) => ids.has(p.id) && p.label?.trim());
-        nd += people.length;
-        nl += pairs.length;
-        // The AI says two names are one person: merge them now (or suggest it, when not plausible from the names).
-        const same: [string, string][] = [];
-        for (const p of people) {
-          const other = p.same_as?.trim();
-          if (other && other !== p.id && ids.has(other)) same.push([ids.get(p.id)!, ids.get(other)!]);
-        }
-        for (const p of pairs) if (relKind(p.label) === "same") same.push(ids.get(p.id)!.split("\u0001") as [string, string]);
-        const suggest = onSame(same);
-        // Save each batch as it comes, so a later failure keeps what was done.
-        x.setAi((ai) => {
-          const next = {
-            ...ai,
-            upTo: Math.max(ai.upTo, limit),
-            provider,
-            descriptions: { ...ai.descriptions },
-            labels: { ...ai.labels },
-            roles: { ...(ai.roles ?? {}) },
-            captions: { ...(ai.captions ?? {}) },
-            groups: { ...(ai.groups ?? {}) },
-          };
-          for (const p of people) {
-            const k = ids.get(p.id)!;
-            next.descriptions[k] = { text: p.description.trim(), upTo: limit, lang };
-            // How much they matter, the line under their name and their group (phone list and map).
-            if (isRole(p.role)) next.roles[k] = { role: p.role, upTo: limit };
-            if (p.caption?.trim()) next.captions[k] = { text: p.caption.trim(), upTo: limit, lang };
-            else delete next.captions[k];
-            if (p.group?.trim()) next.groups[k] = { text: p.group.trim(), upTo: limit, lang };
-            else delete next.groups[k];
-          }
-          for (const p of pairs) next.labels[ids.get(p.id)!] = { label: p.label.trim(), detail: p.detail?.trim() ?? "", upTo: limit, lang };
-          // A "same as" that was not merged shows on the map as a suggestion with a merge button.
-          for (const [a, b] of suggest) {
-            const k = pairKey(a, b);
-            if (relKind(next.labels[k]?.label) !== "same") next.labels[k] = { label: t.xrgSameLabel, detail: "", upTo: limit, lang };
-          }
-          return next;
-        });
-        done++;
-        setStage({ s: "running", done, total });
-      }
-      setStage({ s: "done", msg: t.xrAiDone.replace("{0}", String(nl)).replace("{1}", String(nd)).replace("{2}", usd(spent)) });
+      const sum = await runAi(source(x), p, {
+        call: (job) => invoke<RunResult>("xray_ai_run", { provider, job }),
+        progress: (done, total) => setStage({ s: "running", done, total }),
+        apply: (u) => {
+          saved.labels += u.labels?.length ?? 0;
+          saved.people += u.people?.length ?? 0;
+          // The AI says two names are one person: merge them now (or suggest it, when not plausible from the names).
+          const suggest = u.same?.length ? onSame(u.same) : [];
+          // Saved as each answer comes, so a later failure keeps what was done.
+          x.setAi((ai) => {
+            const next = applyUpdate(ai, u, limit, lang, provider);
+            // A "same as" that was not merged shows on the map as a suggestion with a merge button.
+            for (const [a, b] of suggest) {
+              const k = pairKey(a, b);
+              const had = next.labels[k];
+              if (had?.kind !== "same_person" && relKind(had?.label) !== "same") {
+                next.labels[k] = { label: t.xrgSameLabel, detail: "", upTo: limit, lang, kind: "same_person", v: AI_VERSION };
+              }
+            }
+            return next;
+          });
+        },
+        refresh: async () => {
+          await settle();
+          const now = live.current;
+          return { src: source(now.x), people: now.people, edges: now.edges };
+        },
+        skip,
+      });
+      const msg = t.xrAiDone
+        .replace("{0}", String(sum.labels))
+        .replace("{1}", String(sum.people))
+        .replace("{3}", String(sum.names))
+        .replace("{2}", usd(sum.cost));
+      setStage({ s: "done", msg: sum.dropped ? `${msg}. ${t.xrAiDropped.replace("{0}", String(sum.dropped))}` : msg });
     } catch (e) {
       const msg = String(e);
       const why = msg === "max_tokens" ? t.xrAiTooLong : msg === "refusal" ? t.xrAiRefused : msg === "no_key" ? t.xrAiNoKey.replace("{0}", name) : msg;
-      setStage({ s: "error", msg: done ? `${why} (${t.xrAiPartial.replace("{0}", String(nl)).replace("{1}", String(nd))})` : why });
+      const kept = saved.labels || saved.people;
+      setStage({ s: "error", msg: kept ? `${why} (${t.xrAiPartial.replace("{0}", String(saved.labels)).replace("{1}", String(saved.people))})` : why });
     }
   }
 
@@ -1089,7 +984,13 @@ export function AiButton({
           {stage.s === "confirm" && (
             <>
               <b>{t.xrAiConfirmTitle.replace("{0}", `${name} (${stage.est.model})`)}</b>
-              <p>{t.xrAiConfirmBody.replace("{0}", String(stage.job.pairs.length)).replace("{1}", String(stage.job.people.length)).replace("{2}", String(stage.passages))}</p>
+              <p>
+                {t.xrAiConfirmBody
+                  .replace("{0}", String(stage.plan.pairs.length))
+                  .replace("{1}", String(stage.plan.people.length))
+                  .replace("{3}", String(stage.plan.names.length))
+                  .replace("{2}", String(stage.passages))}
+              </p>
               <p className="xr__muted">
                 {t.xrAiCost
                   .replace("{0}", stage.est.input_tokens.toLocaleString())
@@ -1098,7 +999,7 @@ export function AiButton({
                 {!stage.est.exact_input && t.xrAiCostRough}
               </p>
               <div className="dict__actions">
-                <button className="btn btn--primary" onClick={() => run(stage.job, stage.ids)}>
+                <button className="btn btn--primary" onClick={() => run(stage.plan)}>
                   {t.xrAiSend}
                 </button>
                 <button className="btn" onClick={() => setStage({ s: "idle" })}>

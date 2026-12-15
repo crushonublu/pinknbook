@@ -6,6 +6,8 @@ import { STR, type Lang } from "./i18n";
 import { Icon, type IconName } from "./icons";
 import { wikipediaSummary, type WikiSummary } from "./dictionary";
 import {
+  aiTypeMap,
+  aiVoiceList,
   buildIndex,
   EMPTY_AI,
   EMPTY_EDITS,
@@ -31,6 +33,8 @@ import {
   type XrType,
 } from "./xrayIndex";
 import { castOf, type AiRole, type CastInfo } from "./xrayCast";
+import { relKindOf } from "./xrayAi";
+import type { RelKind } from "./graphLayout";
 import { MobileXRay } from "./XRayMobile";
 
 export const TYPE_ICON: Record<XrType, IconName> = { person: "person", place: "place", org: "org", term: "term" };
@@ -126,7 +130,16 @@ export function useXray(view: any, asin: string, active: boolean, build: boolean
   }, [index]);
 
   const limit = wholeBook ? 1 : fraction;
-  const all = useMemo(() => (index ? entities(index, edits) : []), [index, edits]);
+  // What the AI says each name is (person, place…) counts over the rules.
+  // (Keyed on the types alone: a new label must not rebuild every entity.)
+  const typesKey = JSON.stringify(ai.types ?? {});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const aiTypes = useMemo(() => aiTypeMap(ai), [typesKey]);
+  // Parts of the book a character tells ("tôi" in their diary is them).
+  const voicesKey = JSON.stringify(ai.voices ?? {});
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  const voices = useMemo(() => aiVoiceList(ai), [voicesKey]);
+  const all = useMemo(() => (index ? entities(index, edits, aiTypes, voices) : []), [index, edits, aiTypes, voices]);
   /** Entities seen up to the limit, by how often (the book's makers included). */
   const seen = useMemo(
     () =>
@@ -159,7 +172,7 @@ export function useXray(view: any, asin: string, active: boolean, build: boolean
 
   /** A pair's label: the reader's own, else the AI's if it saw no further than the limit. */
   const labelOf = useCallback(
-    (key: string): { text: string; detail?: string; from: "user" | "ai" | "auto" } | null => {
+    (key: string): { text: string; detail?: string; kind?: RelKind; from: "user" | "ai" | "auto" } | null => {
       const u = userLabels.get(key);
       if (u) return { text: u, from: "user" };
       // Narrator and someone they call "bố tôi": the book says what the tie is.
@@ -171,7 +184,7 @@ export function useXray(view: any, asin: string, active: boolean, build: boolean
         if (kin) return { text: kinLabel(kin), from: "auto" };
       }
       const a = aiLabels.get(key);
-      if (a && a.upTo <= limit + 1e-6) return { text: a.label, detail: a.detail, from: "ai" };
+      if (a && a.upTo <= limit + 1e-6) return { text: a.label, detail: a.detail, kind: relKindOf(a.kind), from: "ai" };
       return null;
     },
     [userLabels, aiLabels, limit, byKey],
@@ -347,7 +360,7 @@ export function mergeAsOne(x: XrayState, aKey: string, bKey: string, auto: boole
   const plan = mergeOrder(a0, b0, roleForms);
   x.setEdits((ed) => {
     if (auto && ed.autoMerged?.includes(pk)) return ed;
-    const ents = entities(index, ed);
+    const ents = entities(index, ed, aiTypeMap(x.ai), aiVoiceList(x.ai));
     const a = findIn(ents, aKey);
     const b = findIn(ents, bKey);
     if (!a || !b || a.key === b.key) return ed;

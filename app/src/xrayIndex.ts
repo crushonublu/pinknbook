@@ -74,7 +74,21 @@ export interface XrAi {
   provider?: string;
   /** `lang`: the language it was written in (redone when the reader's language differs). */
   descriptions: Record<string, { text: string; upTo: number; lang?: string }>;
-  labels: Record<string, { label: string; detail: string; upTo: number; lang?: string }>;
+  /**
+   * Pair key → the tie. `kind` is the AI's kind of tie (xrayAi.ts `AiKind`),
+   * `evidence` the quote from the book it gave as proof, `v` the version of
+   * the AI pass that made it (older ones are made again).
+   */
+  labels: Record<string, { label: string; detail: string; upTo: number; lang?: string; kind?: string; evidence?: string; v?: number }>;
+  /** Name → what the AI says it is (person, place, org, term): over the rules, under the reader. */
+  types?: Record<string, { type: XrType; upTo: number }>;
+  /**
+   * Who says "tôi" / "I" in the narration of a stretch of the book (reading
+   * fractions [from, to)), keyed by `from`: "narrator" for the book's own
+   * narrator, else the name of a person telling that stretch (a diary, letters,
+   * a story inside the story), whose the narrator's appearances there become.
+   */
+  voices?: Record<string, Voice>;
   /** Name → how much the person matters, as the AI judged up to `upTo` (see xrayCast.ts `AiRole`). */
   roles?: Record<string, { role: "main" | "supporting" | "minor" | "not_a_character"; upTo: number }>;
   /** Name → a few words on who they are ("Elizabeth's father"), for the line under the name. */
@@ -83,9 +97,23 @@ export interface XrAi {
   groups?: Record<string, { text: string; upTo: number; lang?: string }>;
 }
 
+export interface Voice {
+  from: number;
+  to: number;
+  speaker: string;
+  upTo: number;
+}
+
+/** The stretches someone other than the narrator tells (for `entities`). */
+export const aiVoiceList = (ai: XrAi): Voice[] => Object.values(ai.voices ?? {}).filter((v) => v.speaker !== "narrator");
+
+/** Name → type, as the AI said (for `entities`). */
+export const aiTypeMap = (ai: XrAi): Record<string, XrType> => Object.fromEntries(Object.entries(ai.types ?? {}).map(([k, v]) => [k, v.type]));
+
 export const EMPTY_EDITS: XrEdits = { merges: {}, hidden: [], names: {}, types: {}, terms: [], labels: {} };
 export const EMPTY_AI: XrAi = { upTo: 0, descriptions: {}, labels: {} };
-export const INDEX_VERSION = 3;
+/** 4: a line break ends a paragraph, chunks are at most MAX_CHUNK long, more signs of people, bodies and things. 5: bare shared names ("John") given out to the full names near them. */
+export const INDEX_VERSION = 5;
 
 const BLOCKS = "p, li, dd, dt, blockquote, h1, h2, h3, h4, h5, h6, td, div";
 const SKIP = new Set(["script", "style", "head", "title", "svg", "math", "rt"]);
@@ -101,17 +129,49 @@ const HONORIFICS = words(
 /** Verbs a person does, said right after their name ("Tom nói", "Tom said"). */
 const ACTS = words(
   "nói bảo hỏi đáp kêu gọi la hét quát cười khóc gật lắc nhìn ngó liếc nghĩ đứng ngồi nằm bước chạy quay mỉm thở nhăn cau giơ cầm nắm ngẩng cúi lẩm thì nhún " +
-    "liền bèn vội nghe cảm thầm hỏi " +
-    "said says asked asks replied answered cried shouted whispered laughed smiled nodded looked thought muttered turned sighed grinned stood sat walked",
+    "liền bèn vội nghe cảm thầm hỏi kể biết muốn gặp thấy hiểu nhớ tin rằng " +
+    "said says asked asks replied answered cried shouted whispered laughed smiled nodded looked thought muttered turned sighed grinned stood sat walked " +
+    "told knew wanted met wrote felt",
 );
-/** Words right before a name that point to a person ("hỏi Tom", "said Tom", "nói với Tom"). */
-const ACTS_BEFORE = new Set(["bảo", "hỏi", "nhìn", "gọi", "said", "asked", "replied", "told", "nói với", "bảo với", "hỏi lại", "nói chuyện với"]);
+/** Words right before a name that point to a person ("hỏi Tom", "said Tom", "nói với Tom", "cô và Tom"). */
+const ACTS_BEFORE = new Set([
+  "bảo", "hỏi", "nhìn", "gọi", "gặp", "nghe", "nói với", "bảo với", "hỏi lại", "nói chuyện với", "báo với", "trao đổi với", "đến gặp",
+  "gọi cho", "email cho", "nhắn tin cho", "tôi và", "cô và", "ông và", "anh và", "bà và", "chị và", "em và",
+  "said", "asked", "replied", "told", "met", "called", "emailed", "he and", "she and", "i and",
+]);
+/** Words right before the name of a body ("công ty Theranos", "tờ Wall Street Journal", "gia nhập Apple", "joined Apple"). */
+const ORG_BEFORE = new Set([
+  ...words("hãng tờ chuỗi trường viện quỹ đảng đội"),
+  "công ty", "tập đoàn", "tổ chức", "tờ báo", "tạp chí", "ngân hàng", "đại học", "học viện", "bệnh viện", "nhà máy", "gia nhập", "nhân viên",
+  "hội đồng", "câu lạc bộ", "trụ sở", "hãng luật", "công ty luật", "joined", "company", "firm", "bank", "newspaper", "magazine",
+]);
+/** Words right before the name of a thing ("máy Edison", "dự án Manhattan", "the ship"). */
+const THING_BEFORE = new Set([
+  // "thứ Sáu", "tháng Tám": a day or a month.
+  ...words("máy chiếc tàu thuốc thứ tháng"),
+  "thiết bị", "hệ thống", "phần mềm", "chương trình", "dự án", "sản phẩm", "đầu đọc", "chiến dịch", "kế hoạch",
+  "device", "machine", "project", "operation", "ship", "program", "product",
+]);
+/** A bare shared name ("John") goes to a full name ("John Fuisz") seen at most this many characters before it. */
+const SHARED_REACH = 2500;
+/** …unless it appears more than this many times as often as all its full forms together (one main character's name). */
+const SHARED_DOMINANT = 4;
+/** How far after a name to look for what the text calls it. */
+const AFTER_CHARS = 90;
+const PRON = /(?:^|[^\p{L}\p{M}])(?:cô|ông|anh|bà|chị|cậu|nàng|hắn|lão|gã|Cô|Ông|Bà|Chị|Cậu|Nàng|Hắn|he|she|him|her|his|He|She|His|Her)(?=$|[^\p{L}\p{M}])/u;
+const ORG_WORD = /(?:^|[^\p{L}\p{M}])(?:công ty|hãng|tập đoàn|chuỗi|họ|Họ|it|its|It|Its|the company|the firm)(?=$|[^\p{L}\p{M}])/u;
+/** A name is a body from this share of its appearances after a word for one. */
+const ORG_SHARE = 0.04;
+/** A name left unsure is a person when this share of its appearances sit next to people. */
+const COORD_SHARE = 0.04;
+/** Between two names that go together ("Elizabeth và Chelsea", "Tom, Huck"). */
+const COORD = /^(?:\s*,\s*|\s+(?:và|hoặc|với|cùng|and|or|with)\s+)$/iu;
 /** Words for a kind of place right before its name ("bang Texas", "người Mỹ", "city of"). */
 const KINDS = new Set([
   ...words(
     "bang tỉnh huyện quận xã làng thôn ấp trấn phố đường sông núi đảo hồ biển vịnh miền vùng xứ nước người tiếng dân trại châu đô quân lính",
   ),
-  "thành phố", "thị trấn", "thủ đô", "kinh đô", "thị xã", "dãy", "dãy núi", "con sông", "ngọn núi",
+  "thành phố", "thị trấn", "thủ đô", "kinh đô", "thị xã", "dãy", "dãy núi", "con sông", "ngọn núi", "thung lũng",
   "city of", "state of", "town of", "province of", "kingdom of", "republic of", "county of", "village of",
 ]);
 /** Words of place ("ở", "in", "from"); people get some of these too. */
@@ -161,39 +221,75 @@ interface SectionText {
   chunks: { start: number; end: number }[];
 }
 
-/** A section's text with paragraph breaks, cut into chunks of a few paragraphs. */
+/**
+ * A section's text with paragraph breaks, cut into chunks of a few paragraphs.
+ * A line break (`<br>`) ends a paragraph too: some books set every paragraph
+ * of a chapter in one block with `<br>` between them, and a chapter-long chunk
+ * made everyone in the chapter "appear together".
+ */
 export function sectionText(doc: Document): SectionText & { nodes: Text[]; starts: number[] } {
   const root = doc.body ?? doc.documentElement;
-  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
-    acceptNode: (n) =>
-      SKIP.has((n.parentElement?.localName ?? "").toLowerCase()) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT,
+  const walker = doc.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT, {
+    acceptNode: (n) => {
+      if (n.nodeType === 1) return (n as Element).localName.toLowerCase() === "br" ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+      return SKIP.has((n.parentElement?.localName ?? "").toLowerCase()) ? NodeFilter.FILTER_REJECT : NodeFilter.FILTER_ACCEPT;
+    },
   });
   const nodes: Text[] = [];
   const starts: number[] = [];
   let text = "";
   let block: Element | null = null;
   const paras: number[] = [0];
-  for (let n = walker.nextNode() as Text | null; n; n = walker.nextNode() as Text | null) {
-    const b = n.parentElement?.closest(BLOCKS) ?? null;
-    if (b !== block && text) {
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    if (n.nodeType === 1) {
+      // <br>: a paragraph break (once, however many follow).
+      if (text && paras[paras.length - 1] !== text.length) {
+        text += "\n";
+        paras.push(text.length);
+      }
+      continue;
+    }
+    const t = n as Text;
+    const b = t.parentElement?.closest(BLOCKS) ?? null;
+    if (b !== block && text && paras[paras.length - 1] !== text.length) {
       text += "\n";
       paras.push(text.length);
     }
     block = b;
-    nodes.push(n);
+    nodes.push(t);
     starts.push(text.length);
-    text += n.data;
+    text += t.data;
   }
-  const chunks: { start: number; end: number }[] = [];
+  return { text, chunks: chunkSpans(text, paras), nodes, starts };
+}
+
+/** A chunk longer than this is cut at sentence ends (a book with no paragraph breaks at all). */
+const MAX_CHUNK = 2000;
+
+/** Chunks of a few paragraphs (at least CHUNK_CHARS each), none longer than MAX_CHUNK. */
+export function chunkSpans(text: string, paras: number[]): { start: number; end: number }[] {
+  const out: { start: number; end: number }[] = [];
+  const push = (s: number, e: number) => {
+    // Too long: end each piece at the first sentence end past CHUNK_CHARS.
+    while (e - s > MAX_CHUNK) {
+      const re = /[.!?…]+["”’»)]*\s+/g;
+      re.lastIndex = s + CHUNK_CHARS;
+      const m = re.exec(text);
+      const cut = m && m.index + m[0].length < e - CHUNK_CHARS / 2 && m.index < s + MAX_CHUNK ? m.index + m[0].length : s + CHUNK_CHARS;
+      out.push({ start: s, end: cut });
+      s = cut;
+    }
+    if (e > s) out.push({ start: s, end: e });
+  };
   let cs = 0;
   for (let i = 1; i <= paras.length; i++) {
     const end = i < paras.length ? paras[i] : text.length;
     if (end - cs >= CHUNK_CHARS || i === paras.length) {
-      if (end > cs) chunks.push({ start: cs, end });
+      push(cs, end);
       cs = end;
     }
   }
-  return { text, chunks, nodes, starts };
+  return out;
 }
 
 /** The range of [offset, offset+length) in a section built by `sectionText`. */
@@ -260,6 +356,14 @@ export interface Evidence {
   at: number;
   /** Starts with a word for a body ("Công ty", "Hội"). */
   head: number;
+  /** After a word for a body ("công ty Theranos", "tờ Times", "gia nhập Apple"). */
+  org?: number;
+  /** After a word for a thing ("máy Edison", "dự án Manhattan"). */
+  thing?: number;
+  /** A personal pronoun ("cô", "ông", "she") soon after it. */
+  pron?: number;
+  /** A word for a body or "they" ("công ty", "hãng", "họ", "it") soon after it. */
+  orgWord?: number;
 }
 
 interface Rec {
@@ -279,6 +383,8 @@ export class Scanner {
   chunks: Chunk[] = [];
   found = new Map<string, Rec>();
   lowerCount = new Map<string, number>();
+  /** Names that go together ("Elizabeth và Chelsea"): form → form → times. */
+  coord = new Map<string, Map<string, number>>();
   /** Words of narration (outside dialogue). */
   narrWords = 0;
 
@@ -304,7 +410,7 @@ export class Scanner {
     };
     const rec = (form: string) => {
       let r = found.get(form);
-      if (!r) found.set(form, (r = { mentions: [], mid: 0, ev: { title: 0, act: 0, kind: 0, at: 0, head: 0 }, nexts: new Map() }));
+      if (!r) found.set(form, (r = { mentions: [], mid: 0, ev: { title: 0, act: 0, kind: 0, at: 0, head: 0, org: 0, thing: 0, pron: 0, orgWord: 0 }, nexts: new Map() }));
       return r;
     };
 
@@ -317,6 +423,7 @@ export class Scanner {
     const gap = (k: number) => text.slice(words[k].at + words[k].w.length, words[k + 1].at);
     /** Only a space (and maybe a comma) between word k and the next. */
     const close = (k: number) => k >= 0 && k + 1 < words.length && SPACE_COMMA.test(gap(k));
+    let last: { form: string; end: number } | null = null;
     for (let i = 0; i < words.length; i++) {
       if (!isCapitalised(words[i].w)) continue;
       // A run of capitalised words separated by single spaces.
@@ -357,10 +464,24 @@ export class Scanner {
         if (KINDS.has(prev) || KINDS.has(prev2)) ev.kind++;
         else if (AT.has(prev)) ev.at++;
         if (ORG_HEADS.has(words[a].w.toLowerCase())) ev.head++;
+        if (ORG_BEFORE.has(prev) || ORG_BEFORE.has(prev2)) ev.org = (ev.org ?? 0) + 1;
+        else if (THING_BEFORE.has(prev) || THING_BEFORE.has(prev2)) ev.thing = (ev.thing ?? 0) + 1;
+        // What the rest of the line calls it: "cô", "ông" for a person, "công ty", "họ" for a body.
+        const after = text.slice(end, end + AFTER_CHARS).split("\n")[0];
+        if (PRON.test(after)) ev.pron = (ev.pron ?? 0) + 1;
+        if (ORG_WORD.test(after)) ev.orgWord = (ev.orgWord ?? 0) + 1;
         if (j + 1 < words.length && SPACE.test(gap(j)) && !isCapitalised(words[j + 1].w)) {
           const w = words[j + 1].w.toLowerCase();
           r.nexts.set(w, (r.nexts.get(w) ?? 0) + 1);
         }
+        // Two names side by side ("Elizabeth và Chelsea"): one tells what the other is.
+        if (last && last.form !== form && COORD.test(text.slice(last.end, start))) {
+          for (const [x, y] of [[last.form, form], [form, last.form]]) {
+            const m = this.coord.get(x) ?? this.coord.set(x, new Map()).get(x)!;
+            m.set(y, (m.get(y) ?? 0) + 1);
+          }
+        }
+        last = { form, end };
       }
       i = j;
     }
@@ -416,12 +537,96 @@ export class Scanner {
     });
   }
 
+  /**
+   * A bare name the book gives to several people ("John" for John Fuisz, John
+   * Fanzio, John Carreyrou; "Lý" for Lý Tam Nhân, Lý Hùng): each appearance
+   * goes to the full name last seen before it in the same section, at most
+   * SHARED_REACH characters back. Those with none near stay the bare name.
+   */
+  resolveShared() {
+    const longs = new Map<string, Set<string>>();
+    for (const key of this.found.keys()) {
+      if (key.startsWith("\u0002") || key.startsWith("term:")) continue;
+      const sp = key.indexOf(" ");
+      if (sp < 0) continue;
+      const first = key.slice(0, sp);
+      if (this.found.has(first)) (longs.get(first) ?? longs.set(first, new Set()).get(first)!).add(key);
+    }
+    // One full name only: `entities` joins the two forms whole. A bare name far
+    // more common than its full forms ("Elizabeth" × 707, "Elizabeth Dietz" × 4)
+    // is one main character's: left alone.
+    const count = (k: string) => this.found.get(k)?.mentions.length ?? 0;
+    const shared = [...longs].filter(([s, l]) => l.size >= 2 && count(s) <= SHARED_DOMINANT * [...l].reduce((n, k) => n + count(k), 0));
+    if (!shared.length) return;
+    // Where the full names appear, section by section, in order.
+    const at = new Map<number, [number, string][]>();
+    for (const [, ls] of shared) {
+      for (const l of ls) for (const m of this.found.get(l)!.mentions) (at.get(m[0]) ?? at.set(m[0], []).get(m[0])!).push([m[1], l]);
+    }
+    for (const list of at.values()) list.sort((a, b) => a[0] - b[0]);
+    const moved = new Set<string>();
+    for (const [short, ls] of shared) {
+      const r = this.found.get(short)!;
+      const stay: Mention[] = [];
+      for (const m of r.mentions) {
+        const list = at.get(m[0]) ?? [];
+        // The last full name of this group before the mention.
+        let lo = 0;
+        let hi = list.length;
+        while (lo < hi) {
+          const mid = (lo + hi) >> 1;
+          if (list[mid][0] < m[1]) lo = mid + 1;
+          else hi = mid;
+        }
+        let pick: string | null = null;
+        for (let k = lo - 1; k >= 0 && m[1] - list[k][0] <= SHARED_REACH; k--) {
+          if (ls.has(list[k][1])) {
+            pick = list[k][1];
+            break;
+          }
+        }
+        if (!pick) {
+          stay.push(m);
+          continue;
+        }
+        const t = this.found.get(pick)!;
+        t.mentions.push(m);
+        t.mid++;
+        moved.add(pick);
+      }
+      r.mid = Math.max(0, r.mid - (r.mentions.length - stay.length));
+      r.mentions = stay;
+    }
+    for (const k of moved) this.found.get(k)!.mentions.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  }
+
   finish(): XrIndex {
+    // The words around a name tell its type from where it was written in full
+    // or alone, before bare shared names are given out.
+    const own = new Map([...this.found].map(([k, r]) => [k, r.mentions.length]));
+    this.resolveShared();
     const forms: XrForm[] = this.kept().map(([key, r]) =>
       key.startsWith("term:")
         ? { form: key.slice(5), type: "term" as XrType, mentions: r.mentions }
-        : { form: key, type: classify(key, r.mentions.length, r.ev), mentions: r.mentions },
+        : { form: key, type: classify(key, own.get(key) || r.mentions.length, r.ev), mentions: r.mentions },
     );
+    // A name the words around it left unsure, often side by side with people
+    // ("Elizabeth và Chelsea"), is a person too.
+    const typeOf = new Map(forms.map((f) => [f.form, f.type]));
+    for (const f of forms) {
+      if (f.type !== "term" || this.terms.includes(f.form) || NOT_PEOPLE.has(f.form.toLowerCase())) continue;
+      // Not a name with signs of a thing or a body ("thứ Sáu", "máy Siemens").
+      const ev = this.found.get(f.form)?.ev;
+      if (!ev || (ev.thing ?? 0) > 0 || (ev.org ?? 0) > 0) continue;
+      let withPeople = 0;
+      let withOthers = 0;
+      for (const [o, c] of this.coord.get(f.form) ?? []) {
+        const t = typeOf.get(o);
+        if (t === "person") withPeople += c;
+        else if (t === "org" || t === "place") withOthers += c;
+      }
+      if (withPeople >= 3 && withPeople >= COORD_SHARE * f.mentions.length && !withOthers) f.type = "person";
+    }
     // The narrator, in the language the book uses, and their kin.
     const vi = this.found.get("\u0002me:vi")?.mentions ?? [];
     const en = this.found.get("\u0002me:en")?.mentions ?? [];
@@ -552,7 +757,7 @@ const PLACES = list(
 /** Gods, holidays and the like: written with a capital, never a character to map. */
 const NOT_PEOPLE = list(
   "Chúa|Chúa Trời|Đức Chúa|Đức Chúa Trời|Chúa Jesus|Chúa Giê-su|Chúa Giêsu|Giê-su|Giêsu|Jesus|Jesus Christ|Christ|Thượng Đế|Đấng|Đấng Tạo Hóa|" +
-    "Đức Thánh Thần|Thánh Thần|Đức Mẹ|Đức Phật|Phật|Phật Tổ|Bồ Tát|Quan Âm|Ngọc Hoàng|Ông Trời|Trời|Allah|God|Lord|Heaven|Satan|Lucifer|" +
+    "Đức Thánh Thần|Thánh Thần|Đức Mẹ|Đức Phật|Phật|Phật Tổ|Bồ Tát|Quan Âm|Ngọc Hoàng|Ông Trời|Trời|Allah|Ala|Thánh Ala|God|Lord|Heaven|Satan|Lucifer|" +
     "Tết|Giáng Sinh|Noel|Phục Sinh|Trung Thu|Christmas|Easter|Thanksgiving|" +
     "Thứ Hai|Thứ Ba|Thứ Tư|Thứ Năm|Thứ Sáu|Thứ Bảy|Chủ Nhật|Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday|" +
     "January|February|March|April|June|July|August|September|October|November|December|" +
@@ -574,10 +779,22 @@ export function classify(form: string, n: number, ev: Evidence): XrType {
   const low = form.toLowerCase();
   const person = (ev.title + ev.act) / n;
   const place = (ev.kind + ev.at) / n;
+  const org = (ev.org ?? 0) / n;
+  const thing = (ev.thing ?? 0) / n;
   if (NOT_PEOPLE.has(low) && person < 0.25) return "term";
   if (ORGS.has(low) || ev.head / n > 0.5) return "org";
   if (PLACES.has(low)) return person >= 0.25 ? "person" : "place";
+  // "máy Edison", "dự án Manhattan", "thứ Sáu": a thing.
+  if ((ev.thing ?? 0) >= 2 && thing >= 0.1 && thing > person && thing >= org) return "term";
+  // "công ty Stanford", "gia nhập Apple": a body, even where "ở Apple" sounds like a place.
+  const orgs = ev.org ?? 0;
+  if (orgs >= 2 && org >= ORG_SHARE && org * 2 >= person && orgs >= ev.kind && orgs * 2 >= ev.at) return "org";
   if (place >= 0.2 && place > person) return "place";
+  if (person >= 0.1) return "person";
+  // What the text calls it next: "cô", "ông" for a person, "công ty", "họ" for a body.
+  const lean = ((ev.pron ?? 0) - (ev.orgWord ?? 0)) / n;
+  if (lean >= 0.1 && (person > 0 || lean >= 0.2)) return "person";
+  if (n >= 15 && lean < 0.1 && (ev.at + orgs) / n >= 0.05 && (ev.orgWord ?? 0) / n >= 0.15) return "org";
   // Few appearances say too little either way.
   if (person >= 0.03 || n < 15) return "person";
   return "term";
@@ -595,13 +812,16 @@ export interface Entity {
   narrator?: boolean;
   /** Is (or was merged with) someone the narrator calls by this kinship word. */
   kin?: string;
+  /** Tells part of the book as "tôi" / "I" (their diary, their letters): some of their appearances are that word. */
+  tells?: boolean;
 }
 
 /**
  * Group forms into entities: the reader's merges, then a short form that
- * begins exactly one longer form joins it.
+ * begins exactly one longer form of the same type joins it. `aiTypes` (name →
+ * type) are what the AI said each name is: over the rules, under the reader.
  */
-export function entities(index: XrIndex, edits: XrEdits): Entity[] {
+export function entities(index: XrIndex, edits: XrEdits, aiTypes: Record<string, XrType> = {}, voices: Voice[] = []): Entity[] {
   const parent = new Map<string, string>();
   const find = (f: string): string => {
     let r = f;
@@ -613,12 +833,13 @@ export function entities(index: XrIndex, edits: XrEdits): Entity[] {
   const byForm = new Map(forms.map((f) => [f.form, f]));
   for (const f of forms) parent.set(f.form, f.form);
 
+  const typeOf = (f: XrForm): XrType => edits.types[f.form] ?? aiTypes[f.form] ?? f.type;
   // Automatic: "Ivan" → "Ivan Fyodorovich" when that is the only longer form starting so.
-  const names = forms.filter((f) => f.type !== "term" && !f.role).map((f) => f.form);
+  const names = forms.filter((f) => typeOf(f) !== "term" && !f.role);
   for (const short of names) {
-    if (edits.merges[short] !== undefined) continue;
-    const longer = names.filter((l) => l !== short && l.startsWith(short + " "));
-    if (longer.length === 1) parent.set(short, longer[0]);
+    if (edits.merges[short.form] !== undefined) continue;
+    const longer = names.filter((l) => l !== short && l.form.startsWith(short.form + " "));
+    if (longer.length === 1 && typeOf(longer[0]) === typeOf(short)) parent.set(short.form, longer[0].form);
   }
   for (const [from, to] of Object.entries(edits.merges)) {
     if (byForm.has(from) && byForm.has(to) && from !== to) {
@@ -641,17 +862,34 @@ export function entities(index: XrIndex, edits: XrEdits): Entity[] {
     // A real name beats "Tôi (người kể)" / "Bố tôi" once they are merged.
     const most = byCount.find((f) => !f.role) ?? byCount[0];
     const kin = fs.find((f) => f.role === "kin")?.kin;
+    // The type most of its appearances have ("Aaron" × 33 over "Aaron Moore" × 6).
+    const votes = new Map<XrType, number>();
+    for (const f of fs) votes.set(typeOf(f), (votes.get(typeOf(f)) ?? 0) + f.mentions.length);
+    const root = byForm.get(key);
+    const voted = [...votes.entries()].sort((a, b) => b[1] - a[1] || (root && a[0] === typeOf(root) ? -1 : 1))[0]?.[0];
     out.push({
       key,
       name: edits.names[key] ?? most.form,
-      type: edits.types[key] ?? byForm.get(key)?.type ?? most.type,
+      type: edits.types[key] ?? aiTypes[key] ?? voted ?? most.type,
       forms: fs.map((f) => f.form),
       mentions,
       ...(fs.some((f) => f.role === "narrator") ? { narrator: true } : {}),
       ...(kin ? { kin } : {}),
     });
   }
-  return out.sort((a, b) => b.mentions.length - a.mentions.length);
+  // "Tôi" in a stretch someone else tells (Raip's diary) is that person.
+  const me = out.find((e) => e.narrator);
+  for (const v of me ? voices : []) {
+    const who = out.find((e) => e.key === v.speaker) ?? out.find((e) => e.forms.includes(v.speaker));
+    if (!who || who === me) continue;
+    const inside = (m: Mention) => m[4] >= v.from && m[4] < v.to;
+    const theirs = me!.mentions.filter(inside);
+    if (!theirs.length) continue;
+    me!.mentions = me!.mentions.filter((m) => !inside(m));
+    who.mentions = [...who.mentions, ...theirs].sort((a, b) => a[4] - b[4]);
+    who.tells = true;
+  }
+  return out.filter((e) => e.mentions.length).sort((a, b) => b.mentions.length - a.mentions.length);
 }
 
 /** Mentions up to a reading fraction. */
@@ -687,9 +925,9 @@ export function links(ents: Entity[], limit: number, minShared = 2): Link[] {
   return out.sort((x, y) => y.chunks.length - x.chunks.length);
 }
 
-/** Text of some chunks (loads their sections). */
+/** Text of some chunks (loads their sections); `raw` keeps it as in the section, so mention offsets still point into it. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function chunkTexts(view: any, index: XrIndex, ids: number[]): Promise<Map<number, string>> {
+export async function chunkTexts(view: any, index: XrIndex, ids: number[], raw = false): Promise<Map<number, string>> {
   const out = new Map<number, string>();
   const bySec = new Map<number, number[]>();
   for (const id of ids) {
@@ -702,7 +940,8 @@ export async function chunkTexts(view: any, index: XrIndex, ids: number[]): Prom
       const { text } = sectionText(doc);
       for (const id of list) {
         const c = index.chunks[id];
-        out.set(id, text.slice(c.start, c.end).replace(/\s+/g, " ").trim());
+        const t = text.slice(c.start, c.end);
+        out.set(id, raw ? t : t.replace(/\s+/g, " ").trim());
       }
     } catch {
       /* section unavailable */

@@ -13,7 +13,7 @@ import { Icon } from "./icons";
 import { MobileReaderSheet } from "./mobile/MobileReaderSheet";
 import { useMobileDismiss } from "./mobile/back";
 import { Switch } from "./stats/Switch";
-import { KIND_ORDER, radialLayout, relKind, type RelKind, type RingNode } from "./graphLayout";
+import { KIND_ORDER, kindOfLabel, radialLayout, type RelKind, type RingNode } from "./graphLayout";
 import { castOrder, type CastGroup } from "./xrayCast";
 import { links, pairKey, upTo, type Entity, type Link } from "./xrayIndex";
 import { avatarColor, initialOf, mergeAsOne, type XrayState } from "./XRay";
@@ -265,7 +265,7 @@ function groupKind(x: XrayState, g: CastGroup, center: string | null, centers: S
   const n = new Map<RelKind, number>();
   for (const k of g.members) {
     if (centers.has(k)) continue;
-    const kind = relKind(x.labelOf(pairKey(k, center))?.text);
+    const kind = kindOfLabel(x.labelOf(pairKey(k, center)));
     if (kind !== "none" && kind !== "same") n.set(kind, (n.get(kind) ?? 0) + 1);
   }
   return [...n.entries()].sort((a, b) => b[1] - a[1] || KIND_ORDER.indexOf(a[0]) - KIND_ORDER.indexOf(b[0]))[0]?.[0] ?? null;
@@ -420,7 +420,7 @@ function FocusView({
   const ring: RingNode[] = used.map((l) => {
     const o = l.a === focus.key ? l.b : l.a;
     const s = sideOf(x, o, focus.key);
-    return { key: o, kind: s?.kind ?? relKind(x.labelOf(l.key)?.text), strength: l.chunks.length, nameW: textW(x.byKey.get(o)?.name ?? o, nameFont), labelW: s ? textW(s.text, labelFont) : 0 };
+    return { key: o, kind: s?.kind ?? kindOfLabel(x.labelOf(l.key)), strength: l.chunks.length, nameW: textW(x.byKey.get(o)?.name ?? o, nameFont), labelW: s ? textW(s.text, labelFont) : 0 };
   });
   // A few ties of theirs, outside: the strongest labelled one of each of the closest.
   const inRing = new Set([focus.key, ...ring.map((r) => r.key)]);
@@ -530,7 +530,7 @@ function TieList({ lang, x, allLinks, inMap, onPick }: { lang: Lang; x: XrayStat
   const rows = allLinks.filter((l) => inMap(l.a) && inMap(l.b) && x.cast.get(l.a)?.tier !== "passing" && x.cast.get(l.b)?.tier !== "passing");
   const byKind = new Map<RelKind, Link[]>();
   for (const l of rows) {
-    const k = relKind(x.labelOf(l.key)?.text);
+    const k = kindOfLabel(x.labelOf(l.key));
     if (k === "same") continue;
     (byKind.get(k) ?? byKind.set(k, []).get(k)!).push(l);
   }

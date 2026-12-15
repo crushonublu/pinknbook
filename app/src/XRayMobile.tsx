@@ -10,7 +10,7 @@ import { MobilePicker } from "./mobile/MobilePicker";
 import { useMobileDismiss } from "./mobile/back";
 import { Switch } from "./stats/Switch";
 import { wikipediaSummary, type WikiSummary } from "./dictionary";
-import { relKind, type RelKind } from "./graphLayout";
+import { kindOfLabel, type RelKind } from "./graphLayout";
 import { castOrder, groups, type CastGroup, type Tier } from "./xrayCast";
 import { isFirstPerson, links, mentionContexts, pairKey, upTo, type Entity, type Link, type Mention, type XrType } from "./xrayIndex";
 import { avatarColor, initialOf, MentionList, TYPE_COLOR, TYPE_ICON, type XrayState } from "./XRay";
@@ -46,7 +46,7 @@ export function sideOf(x: XrayState, who: string, other: string): { text: string
   const key = pairKey(who, other);
   const lab = x.labelOf(key);
   if (!lab) return null;
-  const kind = relKind(lab.text);
+  const kind = kindOfLabel(lab);
   if (kind === "same") return null;
   const bare = lab.text.replace(/\s*\([^)]*\)\s*$/, "").trim();
   const parts = bare.split(/\s+[–—-]\s+/);
@@ -63,7 +63,7 @@ export function useCastGroups(x: XrayState): { groups: CastGroup[]; center: Enti
       center: center?.key ?? null,
       assign: x.edits.groups,
       ai: x.aiGroups,
-      kindOf: (a, b) => relKind(x.labelOf(pairKey(a, b))?.text),
+      kindOf: (a, b) => kindOfLabel(x.labelOf(pairKey(a, b))),
     });
     return { groups: gs, center };
     // eslint-disable-next-line react-hooks/exhaustive-deps
