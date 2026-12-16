@@ -207,6 +207,8 @@ function applyLayout(view: any, p: ReaderPrefs) {
 const IDLE_MS = 3 * 60_000;
 const TICK_MS = 15_000;
 const FLUSH_MS = 60_000;
+/** How long the reader may run ahead of what Kindle knows. */
+const POSITION_PUSH_MS = 60_000;
 
 export default function Reader({
   row,
@@ -607,6 +609,63 @@ export default function Reader({
   const [bookFile, setBookFile] = useState<File | null>(null);
   const pushTimer = useRef<number | null>(null);
 
+  // ---- Reading position up to Kindle ----------------------------------------
+  // Other devices only learn where the reader got to from Amazon, so it goes
+  // up about once a minute while reading, at once when the window is left or
+  // the app goes to the background, and when the book is closed.
+  const pushedFractionRef = useRef<number | null>(null);
+  const posPushing = useRef(false);
+  const posPushTimer = useRef<number | null>(null);
+  const [posPushFail, setPosPushFail] = useState<string | null>(null);
+  const signedInRef = useRef(signedIn);
+  signedInRef.current = signedIn;
+  const pushPosition = async () => {
+    if (posPushTimer.current) {
+      window.clearTimeout(posPushTimer.current);
+      posPushTimer.current = null;
+    }
+    const f = lastFractionRef.current;
+    if (local || !signedInRef.current || !(f > 0) || posPushing.current) return;
+    if (pushedFractionRef.current != null && Math.abs(f - pushedFractionRef.current) < 1e-6) return;
+    posPushing.current = true;
+    try {
+      await invoke("push_reading_position", { asin: row.asin, cdeType: row.cde_type, fraction: f });
+      pushedFractionRef.current = f;
+      setPosPushFail(null);
+    } catch (e) {
+      console.warn("[push position]", e);
+      setPosPushFail(String(e));
+    } finally {
+      posPushing.current = false;
+    }
+  };
+  const pushPositionRef = useRef(pushPosition);
+  pushPositionRef.current = pushPosition;
+  const schedulePositionPush = () => {
+    if (posPushTimer.current != null) return;
+    posPushTimer.current = window.setTimeout(() => {
+      posPushTimer.current = null;
+      void pushPositionRef.current();
+    }, POSITION_PUSH_MS);
+  };
+  useEffect(() => {
+    // Focus moving into the book's frame also blurs the window: only leaving
+    // the app counts.
+    const onBlur = () => window.setTimeout(() => {
+      if (!document.hasFocus()) void pushPositionRef.current();
+    }, 0);
+    const onVis = () => {
+      if (document.visibilityState === "hidden") void pushPositionRef.current();
+    };
+    window.addEventListener("blur", onBlur);
+    document.addEventListener("visibilitychange", onVis);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      document.removeEventListener("visibilitychange", onVis);
+      if (posPushTimer.current) window.clearTimeout(posPushTimer.current);
+    };
+  }, []);
+
   // ---- Reading time -------------------------------------------------------
   // Seconds count while the window is shown and the reader is in use. Time
   // since the last input is held back ("pending") and only kept once the
@@ -764,6 +823,7 @@ export default function Reader({
           if (typeof d.fraction === "number") {
             setFraction(d.fraction);
             lastFractionRef.current = d.fraction;
+            schedulePositionPush();
             // Only page-sized steps forward count as reading; jumps (opening
             // at the saved place, the contents, the progress bar) do not.
             const step = prevFrac.current == null ? 0 : d.fraction - prevFrac.current;
@@ -830,7 +890,8 @@ export default function Reader({
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
       // Push the last reading position up to Amazon so other devices can sync.
       // Fire-and-forget: the component is unmounting.
-      if (lastFractionRef.current > 0 && !local) {
+      const pushed = pushedFractionRef.current;
+      if (lastFractionRef.current > 0 && !local && (pushed == null || Math.abs(lastFractionRef.current - pushed) >= 1e-6)) {
         invoke("push_reading_position", {
           asin: row.asin,
           cdeType: row.cde_type,
@@ -1419,6 +1480,8 @@ export default function Reader({
   // before jumping (like Kindle's "Sync to Furthest Page Read" dialog).
   async function checkSync() {
     setSync({ state: "checking" });
+    // Send this reader's place first (a retry, when the last try failed).
+    await pushPosition();
     try {
       const f = await invoke<Furthest | null>("kindle_furthest", {
         asin: row.asin,
@@ -1562,7 +1625,7 @@ export default function Reader({
               <button onClick={() => { setMobileMenu(false); setSidebar("search"); }}><Icon name="search" size={18} />{t.bsTab}</button>
               {prefs.xray && <button onClick={() => { setMobileMenu(false); setSidebar("xray"); }}><Icon name="xray" size={18} />{t.xrTab}</button>}
               <button onClick={() => { setMobileMenu(false); setSidebar("words"); }}><Icon name="vocab" size={18} />{t.mrWords}</button>
-              {!local && signedIn && <button disabled={sync?.state === "checking"} onClick={() => { setMobileMenu(false); void checkSync(); }}><Icon name="sync" size={18} />{t.mobileSyncKindle}</button>}
+              {!local && signedIn && <button className={posPushFail ? "is-warn" : undefined} disabled={sync?.state === "checking"} onClick={() => { setMobileMenu(false); void checkSync(); }}><Icon name="sync" size={18} />{posPushFail ? t.posPushFail : t.mobileSyncKindle}</button>}
               <button onClick={() => { setMobileMenu(false); setAppearance(true); }}><span className="mr-menu__aa">Aa</span>{t.mrThemes}</button>
             </nav>
           </>}
@@ -1613,11 +1676,11 @@ export default function Reader({
         </button>
         {!local && (
           <button
-            className="reader__tool"
+            className={`reader__tool${posPushFail ? " reader__tool--warn" : ""}`}
             onClick={checkSync}
             disabled={sync?.state === "checking"}
-            title={t.syncKindle}
-            aria-label={t.syncKindle}
+            title={posPushFail ? `${t.posPushFail}\n${posPushFail}` : t.syncKindle}
+            aria-label={posPushFail ? t.posPushFail : t.syncKindle}
           >
             <Icon name="sync" size={18} />
           </button>

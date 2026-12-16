@@ -167,13 +167,47 @@ pub async fn upload_reading_position(
     asin: &str,
     cde_type: &str,
     location: i64,
-    acr: Option<&str>,
+    local: Option<&LocalBuild>,
 ) -> Result<(), AdpError> {
     let ts = annotation_timestamp();
     let item = format!(
         "<last_read begin=\"{location}\" location=\"{location}\" timestamp=\"{ts}\"></last_read>"
     );
-    upload_annotations(creds, asin, cde_type, &item, acr).await
+    upload_annotations(creds, asin, cde_type, &item, local).await
+}
+
+/// Which copy of a book the app holds: its build id and its checksum.
+#[derive(Debug, Clone, PartialEq)]
+pub struct LocalBuild {
+    /// `CR!…`, see `local_acr`.
+    pub acr: String,
+    /// The MOBI header's unique id, see `mobi_unique_id`.
+    pub uid: Option<u32>,
+}
+
+impl LocalBuild {
+    /// `CR!<build>:<checksum>`, the guid Amazon files this copy's sidecar
+    /// under, built without asking Amazon.
+    pub fn guid(&self) -> Option<String> {
+        self.uid.map(|u| format!("{}:{u:08X}", self.acr))
+    }
+}
+
+/// The build id and checksum of a book file.
+pub fn local_build(bytes: &[u8]) -> Option<LocalBuild> {
+    Some(LocalBuild { acr: local_acr(bytes)?, uid: mobi_unique_id(bytes) })
+}
+
+/// The guid to file positions under: the server's, with our build's id when
+/// we hold the book; without one from the server (a personal document no
+/// Kindle has opened yet has no sidecar), the one our copy carries.
+pub(crate) fn choose_guid(server: Option<&str>, local: Option<&LocalBuild>) -> Option<String> {
+    match (server, local) {
+        (Some(g), Some(l)) => Some(guid_for(&l.acr, g)),
+        (Some(g), None) => Some(g.to_string()),
+        (None, Some(l)) => l.guid(),
+        (None, None) => None,
+    }
 }
 
 /// The content id (`CR!…`) of a book file: which build of the book it is.
@@ -226,20 +260,27 @@ pub async fn upload_annotations(
     asin: &str,
     cde_type: &str,
     items: &str,
-    acr: Option<&str>,
+    local: Option<&LocalBuild>,
 ) -> Result<(), AdpError> {
     let key = sign::load_private_key(&creds.device_private_key)?;
     let ctype = if cde_type.is_empty() { "PDOC" } else { cde_type };
 
-    // Fetch the current sidecar to obtain the book guid.
+    // Fetch the current sidecar to obtain the book guid. A book no Kindle has
+    // opened yet has none (404, or no guid): our copy's own guid stands in.
     let get_path = format!("/FionaCDEServiceEngine/sidecar?type={ctype}&key={asin}");
-    let json = signed_get(&key, creds, CDE_HOST, &get_path).await?;
-    let guid = serde_json::from_str::<serde_json::Value>(&json)
-        .ok()
-        .and_then(|v| v["payload"]["guid"].as_str().map(str::to_string))
-        .ok_or_else(|| AdpError::Parse("no guid in sidecar response".into()))?;
+    let server = match signed_get(&key, creds, CDE_HOST, &get_path).await {
+        Ok(json) => serde_json::from_str::<serde_json::Value>(&json)
+            .ok()
+            .and_then(|v| v["payload"]["guid"].as_str().map(str::to_string)),
+        Err(e) if local.and_then(LocalBuild::guid).is_some() => {
+            eprintln!("[sidecar] {asin}: {e}; using the book file's guid");
+            None
+        }
+        Err(e) => return Err(e),
+    };
     // Positions are in our copy's coordinates: say which build that is.
-    let guid = acr.map(|a| guid_for(a, &guid)).unwrap_or(guid);
+    let guid = choose_guid(server.as_deref(), local)
+        .ok_or_else(|| AdpError::Parse("no guid in sidecar response".into()))?;
 
     let ts = annotation_timestamp();
     let body = format!(
@@ -448,6 +489,22 @@ pub fn mobi_total_positions(data: &[u8]) -> Option<i64> {
     (textlen > 0).then_some(textlen)
 }
 
+/// The unique id in a MOBI file's MOBI header (offset 16 of that header, in
+/// record 0). Amazon writes it, in hex, after the `:` of the book's sidecar
+/// guid (checked on two personal documents).
+pub fn mobi_unique_id(data: &[u8]) -> Option<u32> {
+    if data.len() < 82 || &data[60..68] != b"BOOKMOBI" {
+        return None;
+    }
+    let rec0 = u32::from_be_bytes([data[78], data[79], data[80], data[81]]) as usize;
+    let mobi = rec0.checked_add(16)?;
+    if data.get(mobi..mobi.checked_add(4)?)? != b"MOBI" {
+        return None;
+    }
+    let id = data.get(mobi + 16..mobi + 20)?;
+    Some(u32::from_be_bytes([id[0], id[1], id[2], id[3]]))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -526,6 +583,47 @@ mod tests {
             .copy_from_slice(&1_261_053u32.to_be_bytes());
         assert_eq!(mobi_total_positions(&d), Some(1_261_053));
         assert_eq!(mobi_total_positions(b"not a mobi file at all......"), None);
+    }
+
+    /// A PDB whose record 0 holds a PalmDOC header, a MOBI header with unique
+    /// id `uid`, and a `CR!` build id.
+    fn mobi_with(uid: u32) -> Vec<u8> {
+        let mut d = vec![0u8; 86];
+        d[60..68].copy_from_slice(b"BOOKMOBI");
+        d[76..78].copy_from_slice(&1u16.to_be_bytes());
+        d[78..82].copy_from_slice(&86u32.to_be_bytes());
+        d.resize(86 + 16 + 24, 0);
+        d[102..106].copy_from_slice(b"MOBI");
+        d[118..122].copy_from_slice(&uid.to_be_bytes());
+        d.extend_from_slice(b"..CR!CPPE3NY07N38X4SPPZ1JZP7G6NFY..");
+        d
+    }
+
+    #[test]
+    fn unique_id_and_local_guid() {
+        let d = mobi_with(0xE3D0_7144);
+        assert_eq!(mobi_unique_id(&d), Some(0xE3D0_7144));
+        assert_eq!(mobi_unique_id(b"not a mobi file at all......"), None);
+        let b = local_build(&d).unwrap();
+        assert_eq!(b.guid().as_deref(), Some("CR!CPPE3NY07N38X4SPPZ1JZP7G6NFY:E3D07144"));
+        // Small ids keep their leading zeros, as Amazon writes them.
+        assert_eq!(local_build(&mobi_with(0x115)).unwrap().guid().as_deref(), Some("CR!CPPE3NY07N38X4SPPZ1JZP7G6NFY:00000115"));
+    }
+
+    #[test]
+    fn guid_from_server_or_own_copy() {
+        let ours = local_build(&mobi_with(0xE3D0_7144)).unwrap();
+        // The server's checksum, with our build's id.
+        assert_eq!(
+            choose_guid(Some("CR!D3M6MG6ESD7819FFT8431QWW1V7R:E3D07144"), Some(&ours)).as_deref(),
+            Some("CR!CPPE3NY07N38X4SPPZ1JZP7G6NFY:E3D07144")
+        );
+        assert_eq!(choose_guid(Some("CR!X:1"), None).as_deref(), Some("CR!X:1"));
+        // No sidecar yet: our copy's own guid.
+        assert_eq!(choose_guid(None, Some(&ours)), ours.guid());
+        let no_uid = LocalBuild { acr: "CR!X".into(), uid: None };
+        assert_eq!(choose_guid(None, Some(&no_uid)), None);
+        assert_eq!(choose_guid(None, None), None);
     }
 }
 

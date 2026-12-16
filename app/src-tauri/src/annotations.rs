@@ -333,8 +333,13 @@ pub async fn kindle_pull_annotations(
 
 /// The build id (`CR!…`) of the book file the app has for `asin`.
 pub fn book_acr(app: &AppHandle, asin: &str) -> Option<String> {
+    book_build(app, asin).map(|b| b.acr)
+}
+
+/// The build id and checksum of the book file the app has for `asin`.
+pub fn book_build(app: &AppHandle, asin: &str) -> Option<client::LocalBuild> {
     let path = app.path().app_data_dir().ok()?.join("books").join(format!("{asin}.azw3"));
-    client::local_acr(&std::fs::read(path).ok()?)
+    client::local_build(&std::fs::read(path).ok()?)
 }
 
 fn merge_pull(db: &Db, asin: &str, records: Vec<KindleRecord>) -> PullResult {
@@ -500,11 +505,11 @@ pub async fn kindle_push_annotations(
     let creds_bundle = creds::load()?.ok_or_else(|| "not signed in".to_string())?;
     // Without our build's id Amazon would read the positions as its own
     // build's and misplace them, so never push blind.
-    let acr = book_acr(&app, &asin).ok_or("book file not cached")?;
+    let build = book_build(&app, &asin).ok_or("book file not cached")?;
     let ts = client::annotation_timestamp();
     let items: String = pending.iter().map(|p| items_for(p, &ts)).collect();
     if !items.is_empty() {
-        client::upload_annotations(&creds_bundle, &asin, &cde_type, &items, Some(&acr))
+        client::upload_annotations(&creds_bundle, &asin, &cde_type, &items, Some(&build))
             .await
             .map_err(|e| e.to_string())?;
     }

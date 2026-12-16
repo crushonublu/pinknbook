@@ -473,9 +473,9 @@ pub async fn push_reading_position(
         .and_then(client::mobi_total_positions)
         .filter(|t| *t > 0)
         .ok_or_else(|| "book total length unavailable (open the book first)".to_string())?;
-    let acr = bytes.as_deref().and_then(client::local_acr);
+    let build = bytes.as_deref().and_then(client::local_build);
     let location = (fraction.clamp(0.0, 1.0) * total as f64).round() as i64;
-    client::upload_reading_position(&creds_bundle, &asin, &cde_type, location, acr.as_deref())
+    client::upload_reading_position(&creds_bundle, &asin, &cde_type, location, build.as_ref())
         .await
         .map_err(|e| e.to_string())?;
     let db: State<Db> = app.state();
@@ -523,8 +523,8 @@ pub async fn push_status_to_kindle(
         "unread" => 1,
         other => return Err(format!("status {other} is not pushed to Kindle")),
     };
-    let acr = crate::annotations::book_acr(&app, &asin);
-    client::upload_reading_position(&creds_bundle, &asin, &cde_type, location, acr.as_deref())
+    let build = crate::annotations::book_build(&app, &asin);
+    client::upload_reading_position(&creds_bundle, &asin, &cde_type, location, build.as_ref())
         .await
         .map_err(|e| e.to_string())?;
     crate::stats::note_own_position(&db, &asin, location);

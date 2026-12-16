@@ -883,6 +883,9 @@ body.is-dragging-book { cursor: grabbing; -webkit-user-select: none; user-select
 }
 .reader__tool:hover:not(:disabled), .reader__tool.is-on { background: color-mix(in srgb, var(--r-fg) 8%, transparent); color: var(--r-fg); }
 .reader__tool:disabled { opacity: .5; cursor: default; }
+/* The place could not be sent to Kindle: a dot until a push works. */
+.reader__tool--warn { position: relative; }
+.reader__tool--warn::after { content: ""; position: absolute; top: 6px; right: 6px; width: 7px; height: 7px; border-radius: 50%; background: #e5484d; }
 .reader__tool--aa { gap: 1px; align-items: baseline; padding-top: 2px; font-family: "Bookerly", "Literata", Georgia, serif; }
 .reader__aa-s { font-size: 14px; }
 .reader__aa-l { font-size: 20px; }
