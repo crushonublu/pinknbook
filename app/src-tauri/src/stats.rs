@@ -351,14 +351,38 @@ pub(crate) fn estimate_left(estimate: i64, measured: i64) -> i64 {
 fn credit_estimate(db: &Db, asin: &str, secs: i64, positions: i64, found: &Found, days_read: &BTreeSet<NaiveDate>) {
     let shares = split_over_days(secs, found.prev_day, found.today, days_read);
     let spread = found.prev_day < found.today && shares.iter().all(|(d, _)| days_read.contains(d));
+    let mut credited = vec![];
     if spread {
         let merged = found.long_gap || shares.len() > 1;
         for (day, share) in shares {
             add_log(db, day, asin, "kindle", KINDLE_EST_SLOT, share, positions * share / secs, merged);
+            credited.push((day, KINDLE_EST_SLOT.to_string(), share, positions * share / secs));
         }
     } else {
         add_log(db, found.today, asin, "kindle", &found.slot, secs, positions, found.long_gap);
+        credited.push((found.today, found.slot.clone(), secs, positions));
     }
+    let events: Vec<_> = credited
+        .into_iter()
+        .map(|(day, slot, seconds, positions)| {
+            crate::sync::event("estimate", serde_json::json!({
+                "book_key": asin, "reading_day": day.to_string(), "slot": slot, "seconds": seconds, "positions": positions,
+            }))
+        })
+        .collect();
+    crate::sync::enqueue(db, &events);
+}
+
+/// Kindle positions of `asin` that the in-app reader on the account's other
+/// devices read since `since_ms`: measured there, so not estimated here.
+fn read_elsewhere(db: &Db, asin: &str, since_ms: i64) -> i64 {
+    let conn = db.0.lock().unwrap();
+    conn.query_row(
+        "SELECT IFNULL(SUM(positions), 0) FROM remote_log WHERE asin = ?1 AND source = 'app' AND at > ?2",
+        rusqlite::params![asin, since_ms],
+        |r| r.get(0),
+    )
+    .unwrap_or(0)
 }
 
 /// Look at how far the books being read have moved on Kindle and credit the
@@ -413,7 +437,9 @@ async fn estimate_from_positions(app: &AppHandle) -> Result<KindleTick, String> 
             .ok()
         };
         if let Some((loc, at, rebase, since)) = prev {
-            let delta = pos - loc;
+            // What the app read on the account's other devices moved Kindle too
+            // (they push their place): that part is measured, not estimated.
+            let delta = if pos > loc { (pos - loc - read_elsewhere(&db, &b.asin, at * 1000)).max(0) } else { pos - loc };
             moved |= !rebase && delta != 0;
             let total = b.text_length.unwrap_or(0).max(1);
             if !rebase && delta > 0 && (delta as f64) <= MAX_JUMP * total as f64 {
@@ -659,8 +685,14 @@ impl Sources {
 /// which only names the book, is left out here, for every consumer
 /// (summary, periods, wraps, badges).
 pub(crate) fn read_log(conn: &Connection, on: Sources) -> Result<Vec<LogRow>, String> {
+    // This device's log ('' as the device), then what the account's other
+    // devices sent (`sync.rs`; empty while sync is off).
     let mut st = conn
-        .prepare("SELECT day, asin, source, slot, seconds, merged FROM reading_log")
+        .prepare(
+            "SELECT day, asin, source, slot, seconds, merged, '' FROM reading_log
+             UNION ALL
+             SELECT day, asin, source, slot, seconds, 0, device_id FROM remote_log WHERE seconds > 0",
+        )
         .map_err(|e| e.to_string())?;
     let it = st
         .query_map([], |r| {
@@ -671,18 +703,44 @@ pub(crate) fn read_log(conn: &Connection, on: Sources) -> Result<Vec<LogRow>, St
                 r.get::<_, String>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, bool>(5)?,
+                r.get::<_, String>(6)?,
             ))
         })
         .map_err(|e| e.to_string())?;
-    let mut log = vec![];
-    for (day, asin, source, slot, seconds, merged) in it.flatten() {
+    let mut rows = vec![];
+    for (day, asin, source, slot, seconds, merged, device) in it.flatten() {
         let Ok(day) = NaiveDate::parse_from_str(&day, "%Y-%m-%d") else { continue };
         if (source == "kindle" && (!on.kindle || slot == PHONE_SLOT)) || (source == crate::kindle_app::SOURCE && !on.kindle_app) {
             continue;
         }
-        log.push(LogRow { day, asin, source, slot, seconds, merged });
+        rows.push((LogRow { day, asin, source, slot, seconds, merged }, device));
     }
-    Ok(log)
+    Ok(one_estimate_per_book(rows))
+}
+
+/// Every device that saw a Kindle book move estimated the same reading, so
+/// for a day and book only the device with the largest estimate counts;
+/// measured time (app, Kindle app, manual) always adds up.
+fn one_estimate_per_book(rows: Vec<(LogRow, String)>) -> Vec<LogRow> {
+    let mut totals: HashMap<(NaiveDate, String, String), i64> = HashMap::new();
+    for (r, device) in rows.iter().filter(|(r, _)| r.source == "kindle") {
+        *totals.entry((r.day, r.asin.clone(), device.clone())).or_default() += r.seconds;
+    }
+    if totals.keys().map(|(_, _, d)| d).collect::<HashSet<_>>().len() <= 1 {
+        return rows.into_iter().map(|(r, _)| r).collect();
+    }
+    let mut best: HashMap<(NaiveDate, String), (String, i64)> = HashMap::new();
+    for ((day, asin, device), secs) in totals {
+        let e = best.entry((day, asin)).or_insert((device.clone(), secs));
+        // Ties go to this device ('' sorts first), whose rows carry the hour.
+        if secs > e.1 || (secs == e.1 && device < e.0) {
+            *e = (device, secs);
+        }
+    }
+    rows.into_iter()
+        .filter(|(r, device)| r.source != "kindle" || best.get(&(r.day, r.asin.clone())).is_some_and(|(d, _)| d == device))
+        .map(|(r, _)| r)
+        .collect()
 }
 
 /// Everything read on one reading day.
@@ -1028,6 +1086,16 @@ pub fn set_stats_settings(
     if let Some(g) = goal_books_year {
         set_setting(&db, "goal_books_year", &g.clamp(1, 365).to_string())?;
     }
+    // Goals and the estimate switch follow the user to their other devices.
+    let mut events = vec![];
+    for (key, changed) in [("goal_minutes", goal_minutes.is_some()), ("kindle_estimates", kindle_estimates.is_some()), ("goal_books_year", goal_books_year.is_some())] {
+        if let (true, Some(value)) = (changed, setting(&db, key)) {
+            let e = crate::sync::event("setting", serde_json::json!({ "key": key, "value": value }));
+            let _ = set_setting(&db, &format!("sync_at:{key}"), &e["at"].to_string());
+            events.push(e);
+        }
+    }
+    crate::sync::enqueue(&db, &events);
     Ok(())
 }
 
@@ -1113,6 +1181,7 @@ pub(crate) fn log_manual(
         }
     }
     add_log(db, day, &asin, "manual", "manual", minutes * 60, 0, false);
+    share_manual(db, day, &asin);
     // Adding an earlier day than the book's first reading moves its start.
     let conn = db.0.lock().unwrap();
     let _ = conn.execute(
@@ -1179,7 +1248,37 @@ fn manual_on(db: &Db, day: NaiveDate) -> Result<Vec<ManualEntry>, String> {
         .collect())
 }
 
+/// The day's hand-written minutes for a book, as they now stand, to the other devices.
+fn share_manual(db: &Db, day: NaiveDate, asin: &str) {
+    let (secs, title): (i64, Option<String>) = {
+        let conn = db.0.lock().unwrap();
+        let secs = conn
+            .query_row(
+                "SELECT IFNULL(SUM(seconds), 0) FROM reading_log WHERE day = ?1 AND asin = ?2 AND source = 'manual'",
+                rusqlite::params![day.to_string(), asin],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        let title = conn.query_row("SELECT title FROM paper_book WHERE asin = ?1", [asin], |r| r.get(0)).ok();
+        (secs, title)
+    };
+    crate::sync::enqueue(db, &[crate::sync::event("manual", serde_json::json!({
+        "book_key": asin, "reading_day": day.to_string(), "minutes": secs / 60, "deleted": secs == 0, "title": title,
+    }))]);
+}
+
 fn delete_manual(db: &Db, day: NaiveDate, asin: &str) -> Result<(), String> {
+    {
+        let conn = db.0.lock().unwrap();
+        let _ = conn.execute(
+            "DELETE FROM remote_log WHERE day = ?1 AND asin = ?2 AND source = 'manual'",
+            rusqlite::params![day.to_string(), asin],
+        );
+    }
+    let title: Option<String> = db.0.lock().unwrap().query_row("SELECT title FROM paper_book WHERE asin = ?1", [asin], |r| r.get(0)).ok();
+    crate::sync::enqueue(db, &[crate::sync::event("manual", serde_json::json!({
+        "book_key": asin, "reading_day": day.to_string(), "minutes": 0, "deleted": true, "title": title,
+    }))]);
     let conn = db.0.lock().unwrap();
     conn.execute(
         "DELETE FROM reading_log WHERE day = ?1 AND asin = ?2 AND source = 'manual'",

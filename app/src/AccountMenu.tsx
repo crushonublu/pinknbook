@@ -4,6 +4,8 @@ import { STR, type Lang } from "./i18n";
 import { Icon } from "./icons";
 import type { CheckState } from "./Updater";
 import { isAndroid } from "./platform";
+import { SyncDialog } from "./sync/SyncPanel";
+import { SYNC_STR } from "./sync/strings";
 
 /**
  * One title-bar button for everything that is not about the books: device,
@@ -41,6 +43,7 @@ export function AccountMenu({
 }) {
   const t = STR[lang];
   const [open, setOpen] = useState(false);
+  const [syncOpen, setSyncOpen] = useState(false);
   const ref = useRef<HTMLDivElement>(null);
   const [version, setVersion] = useState<string | null>(null);
 
@@ -150,6 +153,18 @@ export function AccountMenu({
               </button>
             </>
           )}
+          <div className="menu__sep" />
+          <button
+            className="menu__item"
+            role="menuitem"
+            onClick={() => {
+              setOpen(false);
+              setSyncOpen(true);
+            }}
+          >
+            <Icon name="sync" size={17} />
+            {SYNC_STR[lang].menu}
+          </button>
           {!isAndroid && <div className="menu__sep" />}
           {!isAndroid && (
           <button
@@ -220,6 +235,7 @@ export function AccountMenu({
           )}
         </div>
       )}
+      {syncOpen && <SyncDialog lang={lang} onClose={() => setSyncOpen(false)} />}
     </div>
   );
 }

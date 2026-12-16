@@ -28,6 +28,7 @@ impl Db {
         conn.execute_batch(crate::genre::SCHEMA)?;
         conn.execute_batch(crate::wrap::SCHEMA)?;
         conn.execute_batch(crate::local_io::SCHEMA)?;
+        conn.execute_batch(crate::sync::SCHEMA)?;
         Ok(Db(Mutex::new(conn)))
     }
 
@@ -297,12 +298,19 @@ impl Db {
     pub fn list_library(&self) -> rusqlite::Result<Vec<LibraryRow>> {
         let conn = self.0.lock().unwrap();
         let mut stmt = conn.prepare(
-            // Prefer the local in-app reading position (foliate fraction, which
-            // matches the reader and Kindle's own location-based %) over the
-            // Amazon furthest-read percentage (byte-based, only shown for books
-            // not yet opened here) — so the card matches what the reader shows.
+            // The furthest place read: this device's reader position or another
+            // device's (both foliate fractions, as the reader shows them), and
+            // Kindle's furthest-read percentage only when it is clearly ahead
+            // (it is byte-based, a little off the reader's %) or nothing else is known.
             "SELECT b.asin, b.type, b.title, b.author, b.content_type, b.purchase_date,
-                    COALESCE(rp.fraction * 100.0, r.percent) AS percent,
+                    CASE
+                      WHEN r.percent IS NOT NULL
+                           AND r.percent > MAX(COALESCE(rp.fraction * 100.0, -1), COALESCE(cp.furthest_frac * 100.0, -1)) + 1.0
+                        THEN r.percent
+                      WHEN rp.fraction IS NOT NULL OR cp.furthest_frac IS NOT NULL
+                        THEN MAX(COALESCE(rp.fraction * 100.0, -1), COALESCE(cp.furthest_frac * 100.0, -1))
+                      ELSE r.percent
+                    END AS percent,
                     r.furthest_pos,
                     m.title, m.author, m.description, m.subjects, m.language, m.publisher,
                     m.cover_file, m.spine_color, m.asin IS NOT NULL,
@@ -313,6 +321,7 @@ impl Db {
              FROM book b
              LEFT JOIN reading_state r ON r.asin = b.asin
              LEFT JOIN reader_position rp ON rp.asin = b.asin
+             LEFT JOIN cloud_position cp ON cp.asin = b.asin
              LEFT JOIN book_meta m ON m.asin = b.asin
              LEFT JOIN book_override o ON o.asin = b.asin
              LEFT JOIN shelf_order so ON so.asin = b.asin

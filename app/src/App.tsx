@@ -41,6 +41,7 @@ import { WrapOffers } from "./wrap/WrapOffers";
 import { useWraps } from "./wrap/useWraps";
 import { WrapViewer } from "./wrap/WrapViewer";
 import { VocabPage } from "./Vocab";
+import { useSync } from "./sync/useSync";
 import { UpdateBanner, useUpdater } from "./Updater";
 import "./App.css";
 import { MobileHome, MobileLibrary, MobileTabs, type MobileTab, type MobileSource } from "./mobile/MobileShell";
@@ -102,6 +103,8 @@ export default function App() {
   /** Where to open the book being read (a saved word's place), if not the saved position. */
   const [readAt, setReadAt] = useState<string | null>(null);
   const stats = useStats(hasLib);
+  // Reading from the account's other devices (optional sync).
+  useSync(stats.refresh);
   // Wrap-ups (week, month, year): offered on Home, listed in Stats, shown in a viewer.
   const wraps = useWraps(stats.summary);
   const [wrapOpen, setWrapOpen] = useState<WrapSummary | null>(null);

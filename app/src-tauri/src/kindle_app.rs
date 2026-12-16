@@ -170,9 +170,13 @@ pub(crate) fn store<Tz: TimeZone>(db: &Db, closed: &[(i64, i64)], next_from: i64
     let mut conn = db.0.lock().unwrap();
     let tx = conn.transaction().map_err(|e| e.to_string())?;
     let mut books: BTreeMap<NaiveDate, Vec<(String, i64)>> = BTreeMap::new();
+    let mut shared = vec![];
     for (day, slot, seconds) in &slots {
         let weights = books.entry(*day).or_insert_with(|| books_for_day(&tx, *day, recent.as_deref()));
         for (asin, share) in share_by_weight(*seconds, weights) {
+            shared.push(crate::sync::event("legacy_day", serde_json::json!({
+                "book_key": asin, "reading_day": day.to_string(), "source": SOURCE, "slot": slot, "seconds": share,
+            })));
             tx.execute(
                 "INSERT INTO reading_log (day, asin, source, slot, seconds) VALUES (?1, ?2, ?3, ?4, ?5)
                  ON CONFLICT(day, asin, source, slot) DO UPDATE SET seconds = seconds + excluded.seconds",
@@ -187,7 +191,11 @@ pub(crate) fn store<Tz: TimeZone>(db: &Db, closed: &[(i64, i64)], next_from: i64
         rusqlite::params![CHECKPOINT, next_from.to_string()],
     )
     .map_err(|e| e.to_string())?;
-    tx.commit().map_err(|e| e.to_string())
+    tx.commit().map_err(|e| e.to_string())?;
+    drop(conn);
+    // Time measured in this phone's Kindle app counts on the user's other devices too.
+    crate::sync::enqueue(db, &shared);
+    Ok(())
 }
 
 // ---- Android --------------------------------------------------------------------------

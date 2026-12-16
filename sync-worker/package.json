@@ -1,0 +1,29 @@
+{
+  "name": "pntome-sync",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "migrate:local": "wrangler d1 migrations apply pntome --local",
+    "migrate:remote": "wrangler d1 migrations apply pntome --remote",
+    "invite": "node scripts/create-invite.mjs"
+  },
+  "allowScripts": {
+    "esbuild": true,
+    "workerd": true,
+    "sharp": false
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "^1.12.0",
+    "@cloudflare/workers-types": "^5.20261214.1",
+    "@vitest/runner": "^4.1.12",
+    "@vitest/snapshot": "^4.1.12",
+    "typescript": "~6.0.3",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.174.0"
+  }
+}

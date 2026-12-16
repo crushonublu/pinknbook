@@ -1,0 +1,50 @@
+/* Sync between devices (SyncPanel). Uses the app's theme variables. */
+.syncd { width: min(520px, 100%); max-height: min(86vh, 760px); overflow-y: auto; }
+.syncp { display: flex; flex-direction: column; gap: 12px; margin-top: 10px; font-size: 14.5px; line-height: 1.5; }
+.syncp p { margin: 0; }
+.syncp h3 { margin: 0 0 6px; font-size: 14px; color: var(--muted); font-weight: 600; text-transform: uppercase; letter-spacing: .04em; }
+.syncp section { display: flex; flex-direction: column; gap: 8px; padding-top: 10px; border-top: 1px solid var(--border); }
+.syncp input, .syncp textarea {
+  width: 100%; box-sizing: border-box; font: inherit; color: inherit; background: transparent;
+  border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px;
+}
+.syncp textarea { resize: vertical; }
+.syncp__intro { color: var(--muted); }
+/* A lone button keeps its own width. */
+.syncp > .btn, .syncp section > .btn { align-self: flex-start; }
+.syncp__row > input { flex: 1; }
+.syncp__consent { display: flex; flex-direction: column; gap: 6px; padding: 12px; border-radius: 12px; background: color-mix(in srgb, var(--accent) 7%, transparent); }
+.syncp__consent p { font-size: 13.5px; }
+.syncp__check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.syncp__check input { width: auto; }
+.syncp__choices { display: flex; flex-direction: column; gap: 8px; }
+.syncp__form { display: flex; flex-direction: column; gap: 10px; }
+.syncp__form label > span { display: block; margin-bottom: 4px; color: var(--muted); font-size: 13px; }
+.syncp__row { display: flex; gap: 8px; align-items: center; }
+.syncp__row--end { justify-content: flex-end; }
+.syncp__status { display: flex; align-items: center; gap: 10px; }
+.syncp__status > div { flex: 1; }
+.syncp__dot { width: 10px; height: 10px; border-radius: 50%; background: #34c77b; flex: none; }
+.syncp__list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.syncp__list li { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.syncp__list em { font-style: normal; color: var(--accent); }
+.syncp__code b { font-family: ui-monospace, "Cascadia Mono", monospace; font-size: 18px; letter-spacing: .08em; user-select: all; }
+.syncp__phrase {
+  margin: 0; padding: 12px 12px 12px 34px; display: grid; grid-template-columns: repeat(3, 1fr); gap: 4px 14px;
+  border: 1px dashed var(--border); border-radius: 12px; font-family: ui-monospace, "Cascadia Mono", monospace; user-select: all;
+}
+.syncp__more { display: flex; flex-direction: column; align-items: flex-start; }
+.syncp__delete { display: flex; flex-direction: column; gap: 8px; width: 100%; }
+.syncp__error { color: #e5484d; }
+.syncp__ok { color: #34c77b; }
+.syncp .btn--small { padding: 4px 10px; font-size: 13px; }
+.syncp .btn--danger { color: #e5484d; border-color: color-mix(in srgb, #e5484d 45%, var(--border)); }
+@media (max-width: 480px) { .syncp__phrase { grid-template-columns: repeat(2, 1fr); } }
+
+/* Book detail: reading rhythm */
+.rhythm { display: flex; flex-direction: column; gap: 8px; }
+.rhythm__bars { display: flex; flex-direction: column; gap: 4px; }
+.rhythm__bar { display: grid; grid-template-columns: 5.5em 1fr 4.5em; align-items: center; gap: 8px; font-size: 13px; }
+.rhythm__bar span:nth-child(2) { height: 8px; border-radius: 4px; background: color-mix(in srgb, var(--accent) 70%, transparent); }
+.rhythm__bar span:last-child { text-align: right; color: var(--muted); }
+.rhythm__facts { display: flex; flex-wrap: wrap; gap: 6px 16px; color: var(--muted); font-size: 13px; }

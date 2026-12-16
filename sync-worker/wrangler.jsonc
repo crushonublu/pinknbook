@@ -1,0 +1,21 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "pntome-sync",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-01",
+  "workers_dev": true,
+  "observability": { "enabled": true },
+  "d1_databases": [
+    { "binding": "DB", "database_name": "pntome", "database_id": "4c8c03a0-e6b6-4a43-b8d4-91b2ed06d9bd", "migrations_dir": "migrations" }
+  ],
+  "kv_namespaces": [
+    { "binding": "CACHE", "id": "5fde0ad2a5054466abcda693db3a6494" }
+  ],
+  "ratelimits": [
+    // Unauthenticated endpoints (register, recover, pair/claim), keyed by IP.
+    { "name": "GUESS_LIMIT", "namespace_id": "4101", "simple": { "limit": 5, "period": 60 } },
+    // Everything else, keyed by user id.
+    { "name": "USER_LIMIT", "namespace_id": "4102", "simple": { "limit": 120, "period": 60 } }
+  ],
+  "triggers": { "crons": ["17 3 * * *"] }
+}

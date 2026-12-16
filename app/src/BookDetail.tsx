@@ -8,6 +8,7 @@ import { Icon } from "./icons";
 import { isReadable, relativeTime, statusLabel } from "./bookInfo";
 import { SHARED } from "./transitions";
 import GoodreadsCard, { useGoodreads } from "./GoodreadsCard";
+import { ReadingRhythm } from "./sync/ReadingRhythm";
 import { BookGenreField } from "./stats/BookGenreField";
 
 /**
@@ -278,6 +279,7 @@ export default function BookDetail({
             </section>
           )}
 
+          <ReadingRhythm asin={row.asin} lang={lang} />
           <GoodreadsCard row={row} lang={lang} gr={gr} />
         </div>
       </div>

@@ -19,6 +19,7 @@ mod meta;
 mod period;
 mod stats;
 mod stk;
+mod sync;
 mod vocab;
 mod wrap;
 mod wrap_export;
@@ -72,6 +73,7 @@ pub fn run() {
             let db_path = data_dir.join("pinknbook.sqlite");
             let database = db::Db::open(&db_path)?;
             app.manage(database);
+            sync::start(app.handle().clone());
             #[cfg(target_os = "android")]
             app.manage(commands::MobileLogin::default());
             Ok(())
@@ -120,6 +122,25 @@ pub fn run() {
             stk::stk_send,
             stk::shared_files_take,
             stats::log_reading,
+            sync::sync_enqueue,
+            sync::sync_flush,
+            sync::sync_pull,
+            sync::sync_status,
+            sync::sync_register,
+            sync::sync_recover,
+            sync::sync_pair_start,
+            sync::sync_pair_claim,
+            sync::sync_leave,
+            sync::sync_devices,
+            sync::sync_revoke_device,
+            sync::sync_rotate_recovery,
+            sync::sync_invites,
+            sync::sync_create_invite,
+            sync::sync_revoke_invite,
+            sync::sync_export,
+            sync::sync_delete_account,
+            sync::sync_newer_place,
+            sync::sync_book_stats,
             stats::kindle_activity_tick,
             kindle_app::kindle_usage_status,
             kindle_app::kindle_usage_open_settings,

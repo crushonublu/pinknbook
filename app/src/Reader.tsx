@@ -6,6 +6,8 @@ import { PageCurl } from "./curl/PageCurl";
 import { contentCSS, FONT_STACKS, loadPrefs, MARGIN_LAYOUT, resolveTheme, savePrefs, THEMES, type ReaderPrefs } from "./readerPrefs";
 import { ReaderSettings } from "./ReaderSettings";
 import { ReaderSidebar, type Bookmark, type NotesSync, type SidebarTab, type TocItem } from "./ReaderSidebar";
+import { PageSpans, entryOf } from "./sync/pageSpans";
+import { SYNC_STR } from "./sync/strings";
 import { COLOR_HEX, drawHighlight, fractionOf, screenRect, type Annotation, type HighlightColor, type KindleRecord } from "./annotate";
 import { HighlightBar, NoteEditor } from "./AnnotationPopup";
 import { PREVIEW_SCALE, ScrubBar, type ScrubMark } from "./ScrubBar";
@@ -46,7 +48,14 @@ interface Furthest {
 
 type SyncDialog =
   | { state: "checking" }
-  | { state: "ask"; curFrac: number; farFrac: number }
+  | {
+      state: "ask";
+      curFrac: number;
+      farFrac: number;
+      /** Asked by itself on opening: where the newer place comes from. */
+      from?: { device?: string | null; at?: number; kindle?: boolean };
+      cfi?: string | null;
+    }
   | { state: "already"; farFrac: number }
   | { state: "none" }
   | { state: "error" };
@@ -247,6 +256,9 @@ export default function Reader({
   const viewRef = useRef<any>(null);
   const saveTimer = useRef<number | null>(null);
   const lastFractionRef = useRef(0);
+  /** Page by page reading for the sync Worker (`sync/pageSpans.ts`). */
+  const spansRef = useRef<PageSpans | null>(null);
+  const spanFracRef = useRef<number | null>(null);
   const curlRef = useRef<PageCurl | null>(null);
   const selectionCleanups = useRef<(() => void)[]>([]);
 
@@ -619,22 +631,41 @@ export default function Reader({
   const [posPushFail, setPosPushFail] = useState<string | null>(null);
   const signedInRef = useRef(signedIn);
   signedInRef.current = signedIn;
+  /** The place, for the user's other devices (sync; a no-op while it is off). */
+  const sharePosition = (f: number, amazon: string) => {
+    const tl = row.text_length ?? 0;
+    return invoke("sync_enqueue", {
+      events: [{
+        kind: "position", id: crypto.randomUUID(), at: Date.now(), book_key: row.asin, frac: f,
+        loc: tl > 0 ? Math.round(f * tl) : null, cfi: locRef.current?.cfi ?? null, source: "reader",
+        amazon, amazon_at: Date.now(),
+      }],
+    }).catch(() => undefined);
+  };
   const pushPosition = async () => {
     if (posPushTimer.current) {
       window.clearTimeout(posPushTimer.current);
       posPushTimer.current = null;
     }
     const f = lastFractionRef.current;
-    if (local || !signedInRef.current || !(f > 0) || posPushing.current) return;
+    if (!(f > 0) || posPushing.current) return;
     if (pushedFractionRef.current != null && Math.abs(f - pushedFractionRef.current) < 1e-6) return;
+    if (local || !signedInRef.current) {
+      // No Kindle to tell: the sync server still gets it.
+      pushedFractionRef.current = f;
+      await sharePosition(f, "skipped");
+      return;
+    }
     posPushing.current = true;
     try {
       await invoke("push_reading_position", { asin: row.asin, cdeType: row.cde_type, fraction: f });
       pushedFractionRef.current = f;
       setPosPushFail(null);
+      await sharePosition(f, "ok");
     } catch (e) {
       console.warn("[push position]", e);
       setPosPushFail(String(e));
+      await sharePosition(f, `fail:${String(e).slice(0, 60)}`);
     } finally {
       posPushing.current = false;
     }
@@ -651,16 +682,25 @@ export default function Reader({
   useEffect(() => {
     // Focus moving into the book's frame also blurs the window: only leaving
     // the app counts.
+    // Leaving also pauses the page clock and sends what the sync queue holds.
+    const leave = () => {
+      spansRef.current?.hide();
+      void pushPositionRef.current().finally(() => invoke("sync_flush").catch(() => undefined));
+    };
     const onBlur = () => window.setTimeout(() => {
-      if (!document.hasFocus()) void pushPositionRef.current();
+      if (!document.hasFocus()) leave();
     }, 0);
+    const onFocus = () => spansRef.current?.show();
     const onVis = () => {
-      if (document.visibilityState === "hidden") void pushPositionRef.current();
+      if (document.visibilityState === "hidden") leave();
+      else spansRef.current?.show();
     };
     window.addEventListener("blur", onBlur);
+    window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onVis);
     return () => {
       window.removeEventListener("blur", onBlur);
+      window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onVis);
       if (posPushTimer.current) window.clearTimeout(posPushTimer.current);
     };
@@ -689,7 +729,10 @@ export default function Reader({
     lastInput.current = now;
   };
   const noteInputRef = useRef(noteInput);
-  noteInputRef.current = noteInput;
+  noteInputRef.current = () => {
+    noteInput();
+    spansRef.current?.input();
+  };
   const flushReading = () => {
     const secs = Math.round(committed.current);
     if (secs < 5) return;
@@ -812,6 +855,18 @@ export default function Reader({
         applyLayout(view, prefsRef.current);
         view.renderer.setStyles?.(contentCSS(prefsRef.current, theme));
 
+        spansRef.current = new PageSpans(
+          row.asin,
+          row.text_length ?? 0,
+          () => {
+            const p = prefsRef.current;
+            return {
+              font: p.font, size: p.size, spacing: p.spacing, margins: p.margins, spread: p.spread, theme: p.theme,
+              w: window.innerWidth, h: window.innerHeight, platform: isAndroid ? "android" : "desktop",
+            };
+          },
+          (row.percent ?? 0) / 100,
+        );
         view.addEventListener("relocate", (e: CustomEvent) => {
           const d = e.detail ?? {};
           if (isAndroid && typeof d.time?.section === "number") setMobileChapterMinutes(Math.max(0, Math.ceil(d.time.section)));
@@ -828,6 +883,17 @@ export default function Reader({
             // at the saved place, the contents, the progress bar) do not.
             const step = prevFrac.current == null ? 0 : d.fraction - prevFrac.current;
             if (step > 0 && step < 0.01) progressAcc.current += step;
+            if (spanFracRef.current !== d.fraction) {
+              spansRef.current?.turn({
+                fraction: d.fraction,
+                section: typeof d.section?.current === "number" ? d.section.current : null,
+                page: typeof view.renderer?.page === "number" ? view.renderer.page : null,
+                pages: typeof view.renderer?.pages === "number" ? view.renderer.pages : null,
+                chars: d.range ? String(d.range).length : null,
+                entry: entryOf(prevFrac.current == null ? null : step),
+              });
+              spanFracRef.current = d.fraction;
+            }
             prevFrac.current = d.fraction;
             // Reading on from where X-Ray went: the reader stays there.
             if (jumpFromRef.current && step > 0 && step < 0.01 && ++jumpPages.current > 3) setJumpFrom(null);
@@ -875,6 +941,7 @@ export default function Reader({
           loadWords();
           await fixKindlePositions();
           pullKindle(false);
+          void offerNewerPlace();
         }
       } catch (e) {
         if (!cancelled) {
@@ -888,6 +955,14 @@ export default function Reader({
       cancelled = true;
       stopHostGestures?.();
       if (saveTimer.current) window.clearTimeout(saveTimer.current);
+      spansRef.current?.close();
+      spansRef.current = null;
+      {
+        const f = lastFractionRef.current;
+        const shared = pushedFractionRef.current;
+        const share = f > 0 && (shared == null || Math.abs(f - shared) >= 1e-6) ? sharePosition(f, local || !signedInRef.current ? "skipped" : "pending") : Promise.resolve();
+        void share.finally(() => invoke("sync_flush").catch(() => undefined));
+      }
       // Push the last reading position up to Amazon so other devices can sync.
       // Fire-and-forget: the component is unmounting.
       const pushed = pushedFractionRef.current;
@@ -1508,9 +1583,47 @@ export default function Reader({
 
   async function applySync() {
     if (sync?.state !== "ask") return;
-    const { farFrac } = sync;
+    const { farFrac, cfi } = sync;
     setSync(null);
+    if (cfi) {
+      try {
+        await viewRef.current?.goTo(cfi);
+        return;
+      } catch {
+        /* another build of the book: go by fraction */
+      }
+    }
     await jumpToAmazon(viewRef.current, farFrac);
+  }
+
+  const dismissKey = `pnb.placeDismissed.${row.asin}`;
+  /**
+   * On opening: when another device of the account read this book more
+   * recently (sync), or Kindle is further on, ask before moving — once per
+   * place ("Later" is remembered).
+   */
+  async function offerNewerPlace() {
+    const cur = lastFractionRef.current;
+    const dismissed = Number(localStorage.getItem(dismissKey) ?? "NaN");
+    const fresh = (f: number) => Math.abs(f - cur) > 0.002 && !(Math.abs(f - dismissed) < 0.0005);
+    const ask = (next: Extract<SyncDialog, { state: "ask" }>) => setSync((s) => s ?? next);
+    try {
+      const p = await invoke<{ frac: number; cfi: string | null; at: number; device_name: string | null } | null>("sync_newer_place", { asin: row.asin });
+      if (p && fresh(p.frac)) {
+        ask({ state: "ask", curFrac: cur, farFrac: p.frac, cfi: p.cfi, from: { device: p.device_name, at: p.at } });
+        return;
+      }
+    } catch {
+      /* offline: Kindle may still know */
+    }
+    if (local || !signedInRef.current) return;
+    try {
+      const f = await invoke<Furthest | null>("kindle_furthest", { asin: row.asin, cdeType: row.cde_type });
+      const far = f ? f.fraction ?? (f.percent != null ? f.percent / 100 : null) : null;
+      if (far != null && far > cur + 0.003 && fresh(far)) ask({ state: "ask", curFrac: cur, farFrac: far, from: { kindle: true } });
+    } catch {
+      /* offline */
+    }
   }
 
   const scrubMarksXray = xr.ready && xrSel && prefs.xray
@@ -1968,12 +2081,31 @@ export default function Reader({
             {sync.state === "checking" && <p>{t.syncChecking}</p>}
             {sync.state === "ask" && (
               <>
-                <p>
-                  {t.syncCurrent} <b>{fmtPos(sync.curFrac)}</b>. {t.syncFurthest}{" "}
-                  <b>{fmtPos(sync.farFrac)}</b>. {t.syncGoQuestion}
-                </p>
+                {sync.from ? (
+                  <p>
+                    {t.syncCurrent} <b>{fmtPos(sync.curFrac)}</b>.{" "}
+                    {sync.from.kindle
+                      ? SYNC_STR[lang].readOnKindle.replace("{0}", fmtPos(sync.farFrac))
+                      : SYNC_STR[lang].readOn
+                          .replace("{0}", fmtPos(sync.farFrac))
+                          .replace("{1}", sync.from.device || SYNC_STR[lang].otherDevice)
+                          .replace("{2}", new Date(sync.from.at ?? Date.now()).toLocaleString(lang === "vi" ? "vi-VN" : "en-GB", { hour: "2-digit", minute: "2-digit", day: "2-digit", month: "2-digit" }))}{" "}
+                    {t.syncGoQuestion}
+                  </p>
+                ) : (
+                  <p>
+                    {t.syncCurrent} <b>{fmtPos(sync.curFrac)}</b>. {t.syncFurthest}{" "}
+                    <b>{fmtPos(sync.farFrac)}</b>. {t.syncGoQuestion}
+                  </p>
+                )}
                 <div className="reader__dialog-actions">
-                  <button className="btn" onClick={() => setSync(null)}>
+                  <button
+                    className="btn"
+                    onClick={() => {
+                      if (sync.from) localStorage.setItem(dismissKey, String(sync.farFrac));
+                      setSync(null);
+                    }}
+                  >
                     {t.syncLater}
                   </button>
                   <button className="btn btn--primary" onClick={applySync}>
