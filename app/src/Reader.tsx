@@ -947,11 +947,20 @@ export default function Reader({
     });
     doc.addEventListener("pointerdown", () => closePeek());
     doc.addEventListener("wheel", (e) => onWheelRef.current(e), { passive: false });
+    // Keys pressed while the book's frame has focus (after clicking the page,
+    // or when the window gets focus back) never reach the reader's window
+    // listeners on their own: hand them over so arrows, Escape and the
+    // shortcuts work wherever focus is.
     doc.addEventListener("keydown", (e) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
-        e.preventDefault();
-        setSidebar("search");
-      }
+      if (e.defaultPrevented || e.isComposing) return;
+      const t = e.target as HTMLElement | null;
+      if (t?.closest?.("input, select, textarea, [contenteditable='true']")) return;
+      const copy = new KeyboardEvent("keydown", {
+        key: e.key, code: e.code, location: e.location, repeat: e.repeat,
+        ctrlKey: e.ctrlKey, shiftKey: e.shiftKey, altKey: e.altKey, metaKey: e.metaKey,
+        bubbles: true, cancelable: true,
+      });
+      if (!window.dispatchEvent(copy)) e.preventDefault();
     });
     let moveFrame = 0;
     doc.addEventListener("pointermove", (e) => {
